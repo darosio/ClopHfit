@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -75,6 +76,18 @@ _K_MIN_POINTS = 2
 _POSTERIOR_K_NDIM = 2
 #: A joint posterior needs enough points to show a density.
 _MIN_JOINT_DRAWS = 10
+#: Points on the ridge density grid; fine enough that a smooth kernel, not
+#: the grid, sets the visual width.
+_RIDGE_GRID = 512
+#: Fewest temperatures at which the relation panel is drawn square.
+_SQUARE_THERMO_TEMPS = 3
+#: Height of the K ridge pane per temperature, in titration-row units. About
+#: 0.7 in of lane spacing on a 3.6 in row: enough for a readable ridge and a
+#: label, without the tall narrow strip six lanes made at 0.32.
+_RIDGE_ROW_PER_TEMP = 0.20
+#: Peak ridge height, in lane units. Below 1 so adjacent temperature lanes do
+#: not merge; the ridge grows upward from its own baseline only.
+_RIDGE_HEIGHT = 0.62
 #: Standardized-residual cut marked on the quantile panel; 3 is the band a normal
 #: interval assumes, and the fraction beyond it is what the panel reports.
 _Z_CUT = 3.0
@@ -358,15 +371,14 @@ def plot_global_panels(  # ruff: ignore[too-many-arguments, too-many-statements,
     return path
 
 
-def plot_residual_panels(  # ruff: ignore[too-many-arguments, too-many-statements]
-    path: Path,
+def _residual_figure(  # ruff: ignore[too-many-statements]
     spectra: Mapping[str, tuple[Any, Any]],
     fit: SpectralFit,
     wells: Sequence[str],
     x: ArrayF,
     *,
     title: str,
-) -> Path:
+) -> Any:  # ruff: ignore[any-type] - the matplotlib Figure type is not imported at runtime
     """Draw what the whole-spectrum fit left behind, per scan.
 
     Three questions the fit's K does not answer on its own: where the residual
@@ -382,8 +394,6 @@ def plot_residual_panels(  # ruff: ignore[too-many-arguments, too-many-statement
 
     Parameters
     ----------
-    path : Path
-        Where to write the figure (``.pdf`` or ``.png``, by suffix).
     spectra : Mapping[str, tuple[Any, Any]]
         The scans the fit consumed, as ``sample_spectra`` returned them.
     fit : SpectralFit
@@ -397,8 +407,8 @@ def plot_residual_panels(  # ruff: ignore[too-many-arguments, too-many-statement
 
     Returns
     -------
-    Path
-        The path of the figure that was written.
+    Any
+        The figure, or ``None`` when the fit holds no residual for these scans.
     """
     import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
     from matplotlib import colormaps  # ruff: ignore[import-outside-top-level]
@@ -406,7 +416,7 @@ def plot_residual_panels(  # ruff: ignore[too-many-arguments, too-many-statement
 
     scans = [name for name in spectra if name in fit.residuals]
     if not scans:
-        return path
+        return None
     xa = np.asarray(x, dtype=np.float64)
     order = np.argsort(xa)
     fig, axes = plt.subplots(
@@ -497,9 +507,156 @@ def plot_residual_panels(  # ruff: ignore[too-many-arguments, too-many-statement
         x=0.01,
         ha="left",
     )
+    return fig
+
+
+def plot_residual_panels(  # ruff: ignore[too-many-arguments]
+    path: Path,
+    spectra: Mapping[str, tuple[Any, Any]],
+    fit: SpectralFit,
+    wells: Sequence[str],
+    x: ArrayF,
+    *,
+    title: str,
+) -> Path:
+    """Write one temperature's residual figure to ``path``.
+
+    See :func:`_residual_figure`, which builds it; the joint fit writes several
+    of them into one document through :func:`plot_joint_residual_panels`.
+    """
+    import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
+
+    fig = _residual_figure(spectra, fit, wells, x, title=title)
+    if fig is None:
+        return path
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, bbox_inches="tight")
     plt.close(fig)
+    return path
+
+
+def plot_joint_residual_panels(  # ruff: ignore[too-many-arguments]
+    path: Path,
+    *,
+    title: str,
+    wells: Sequence[str],
+    amplitude: np.ndarray,
+    amplitude_span: np.ndarray,
+    axis_by_temp: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    rows: Sequence[
+        tuple[str, Mapping[str, tuple[Any, Any]], SpectralFit, Sequence[str], ArrayF]
+    ],
+    interval_label: str = "94% posterior",
+) -> Path:
+    """Write a joint fit's residuals: shared panels once, then one page per temperature.
+
+    The wells of a plate are the same aliquots at every temperature, so the
+    whole-spectrum joint model infers **one** amplitude per well for the whole
+    run. Drawing that panel once per temperature, as the per-temperature
+    residual figure does, repeats an identical picture and implies it belongs to
+    the page it sits on. The first page therefore carries what the temperatures
+    share - the per-well loading, and each temperature's latent axis on one
+    common scale - and each temperature then gets its own residual page.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the document.
+    title : str
+        Sample name.
+    wells : Sequence[str]
+        Well label per entry of ``amplitude``.
+    amplitude : np.ndarray
+        ``(n_well,)`` shared relative protein factor, posterior median.
+    amplitude_span : np.ndarray
+        ``(2, n_well)`` lower and upper errors of ``amplitude``.
+    axis_by_temp : Mapping[str, tuple[np.ndarray, np.ndarray]]
+        Temperature label to ``(median, span)`` of that temperature's latent
+        titrant per well; ``span`` is ``(2, n_well)``.
+    rows : Sequence[tuple[str, Mapping[str, tuple[Any, Any]], SpectralFit, Sequence[str], ArrayF]]
+        ``(temperature, spectra, fit, wells, titrant)`` per fitted temperature.
+    interval_label : str
+        What the amplitude error bars are, for the axis label.
+
+    Returns
+    -------
+    Path
+        The path of the document that was written.
+    """
+    import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
+    from matplotlib.backends.backend_pdf import (  # ruff: ignore[import-outside-top-level]
+        PdfPages,
+    )
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with PdfPages(path) as pdf:
+        fig, axes = plt.subplots(
+            1, 2, figsize=(11.0, 4.2), squeeze=False, constrained_layout=True
+        )
+        amp_ax, axis_ax = axes[0]
+        # column order, as the quench figure has it: the replicates of one
+        # solution sit together and the panel reads like the plate
+        order = _well_column_order(wells)
+        x_pos = np.arange(order.size)
+        span = np.asarray(amplitude_span, dtype=np.float64)
+        amp = np.asarray(amplitude, dtype=np.float64)[order]
+        _draw_well_loading(
+            amp_ax,
+            wells=[wells[i] for i in order],
+            median=amp,
+            lower=amp - span[0][order],
+            upper=amp + span[1][order],
+            # compact: on a single row a long title runs off the figure edge,
+            # and the sample name is on the file and the per-temperature pages
+            title=f"shared loading: one factor per well ({interval_label})",
+            xlabel="well, grouped by plate column",
+        )
+        colours = ["#4C78A8", "#F58518", "#54A24B", "#B279A2", "#E45756", "#72B7B2"]
+        # the axis panel reads in titrant order, not in loading order: the
+        # question is how far each temperature's axis moved, and sorting by
+        # loading turns that into a sawtooth
+        first_median = np.asarray(
+            next(iter(axis_by_temp.values()))[0], dtype=np.float64
+        )
+        axis_order = np.argsort(first_median, kind="stable")
+        for i, (temp, (median, spread)) in enumerate(axis_by_temp.items()):
+            med = np.asarray(median, dtype=np.float64)[axis_order]
+            err = np.asarray(spread, dtype=np.float64)[:, axis_order]
+            axis_ax.errorbar(
+                x_pos,
+                med,
+                yerr=err,
+                fmt="o-",
+                ms=3,
+                lw=0.8,
+                capsize=1.2,
+                color=colours[i % len(colours)],
+                label=f"{temp} °C",
+            )
+        axis_ax.set_xticks(x_pos)
+        axis_ax.set_xticklabels(
+            [str(wells[i]) for i in axis_order], rotation=90, fontsize=6
+        )
+        axis_ax.set_xlabel("well, in titrant order")
+        axis_ax.set_ylabel("latent titrant")
+        axis_ax.set_title(
+            "latent axis: one per temperature (the buffer moves, the wells do not)",
+            fontsize=9,
+            loc="left",
+        )
+        axis_ax.legend(fontsize=7, frameon=False, ncol=2)
+        # no figure-level title: the left panel's carries the sample name, and
+        # a second one on the same single row collided with it
+        pdf.savefig(fig, bbox_inches="tight")
+        plt.close(fig)
+        for temp, spectra, fit, row_wells, x in rows:
+            page = _residual_figure(
+                spectra, fit, row_wells, x, title=f"{title} at {temp}"
+            )
+            if page is None:
+                continue
+            pdf.savefig(page, bbox_inches="tight")
+            plt.close(page)
     return path
 
 
@@ -526,6 +683,23 @@ def _erfinv(y: ArrayF) -> ArrayF:
     from scipy.special import erfinv  # ruff: ignore[import-outside-top-level]
 
     return np.asarray(erfinv(np.asarray(y, dtype=np.float64)), dtype=np.float64)
+
+
+def _side_panel_rows(name: str, n_temp_rows: int) -> float:
+    """Height of one side diagnostic, in units of one titration row.
+
+    A thermodynamic pane asks for slightly more than one row when the figure
+    has three or more temperatures (where it is drawn square), and for exactly
+    one row otherwise. The K ridge pane asks for 0.62 row per temperature, which
+    is a little more than one lane unit, so six lanes do not compress into a
+    strip. The gridspec renormalises these to the space available, so the
+    thermodynamic panes stay no taller than a titration row.
+    """
+    if name == "k_posterior":
+        return max(1.0, _RIDGE_ROW_PER_TEMP * n_temp_rows)
+    if name == "thermo" and n_temp_rows >= _SQUARE_THERMO_TEMPS:
+        return 1.15
+    return 1.0
 
 
 def plot_global_temperature_panels(  # ruff: ignore[complex-structure, too-many-arguments, too-many-branches, too-many-statements]
@@ -596,11 +770,18 @@ def plot_global_temperature_panels(  # ruff: ignore[complex-structure, too-many-
     ])
     side_axes: dict[str, Any] = {}
     if side_panels:
-        # Give each diagnostic its own legible panel. The old two-panel side
-        # column squeezed six-temperature K posteriors into a narrow histogram
-        # strip; temperature-aligned ridges need vertical room for their labels.
+        # Height ratios are in titration-row units: a thermodynamic pane asks
+        # for one row, the K ridges for about 0.62 row per temperature. A pane
+        # never gets more height than one titration row, so it cannot dominate
+        # them; the ridges get the rest because their labels need it.
+        n_temp_rows = len(drawable)
+        unit = {name: _side_panel_rows(name, n_temp_rows) for name in side_panels}
         side = gridspec.GridSpecFromSubplotSpec(
-            len(side_panels), 1, subplot_spec=layout[:, columns], hspace=0.35
+            len(side_panels),
+            1,
+            subplot_spec=layout[:, columns],
+            height_ratios=[unit[name] for name in side_panels],
+            hspace=0.45,
         )
         side_axes = {
             name: fig.add_subplot(side[row, 0]) for row, name in enumerate(side_panels)
@@ -608,6 +789,14 @@ def plot_global_temperature_panels(  # ruff: ignore[complex-structure, too-many-
     thermo_ax = side_axes.get("thermo")
     posterior_ax = side_axes.get("k_posterior")
     thermo_joint_ax = side_axes.get("thermo_joint")
+    if thermo_ax is not None and len(drawable) >= _SQUARE_THERMO_TEMPS:
+        # with three or more temperatures the relation panel has room to be
+        # square, the shape the per-temperature panels have
+        thermo_ax.set_box_aspect(1)
+    if thermo_joint_ax is not None:
+        # the dH-dS cloud is a two-dimensional distribution: a square pane keeps
+        # its axes in the same units per inch and stops it looking like a strip
+        thermo_joint_ax.set_box_aspect(1)
     for row, (group, scans, is_ph) in enumerate(drawable):
         x = np.asarray(group.x, dtype=np.float64)
         fit = group.fit
@@ -869,6 +1058,8 @@ def plot_global_temperature_panels(  # ruff: ignore[complex-structure, too-many-
                 va="top",
                 fontsize=8,
             )
+        # the loading spread is the wells panel's number, not this one's; drawing
+        # it here collided with the legend in a half-height pane
         thermo_ax.legend(fontsize=5.5, frameon=False, loc="lower right")
     if posterior_k is not None and posterior_ax is not None:
         temps = sorted(posterior_k)
@@ -1521,6 +1712,99 @@ def _draw_quench_ladder(
     ladder_ax.legend(fontsize=8)
 
 
+def _well_column_order(wells: Sequence[str]) -> np.ndarray:
+    """Order wells by plate column, keeping each column's replicates together.
+
+    The EnSpire notes lay one temperature out as replicate rows of one nominal
+    target series, so ``A04``/``B04``/``C04`` are three wells of the same
+    solution. Sorting on the column number therefore groups the replicates of a
+    level - and the zero-chloride controls, which sit in the first columns -
+    instead of scattering them across the panel. Wells without a trailing
+    number keep their listed order after the numbered ones.
+    """
+
+    def key(item: tuple[int, str]) -> tuple[int, int, str]:
+        _index, label = item
+        digits = "".join(ch for ch in label if ch.isdigit())
+        return (0, int(digits), label) if digits else (1, 0, label)
+
+    labels = [str(well) for well in wells]
+    return np.asarray(
+        [index for index, _label in sorted(enumerate(labels), key=key)], dtype=int
+    )
+
+
+def _draw_well_loading(  # ruff: ignore[too-many-arguments]
+    ax: Axes,
+    *,
+    wells: Sequence[str],
+    median: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    title: str,
+    controls: np.ndarray | None = None,
+    xlabel: str = "well, grouped by plate column",
+) -> None:
+    """Draw one loading estimate per well, in the order the caller gives.
+
+    The wells are drawn *in the caller's order* and labelled in that same
+    order. Sorting the tick labels while leaving the points where they were is
+    how this panel came to claim "sorted by fitted factor" while showing plate
+    order with permuted names: every label but the first was attached to another
+    well's factor.
+
+    ``controls`` marks the wells whose loading spread *is* ``sigma_protein``;
+    they are drawn green and their spread is shaded.
+    """
+    med = np.asarray(median, dtype=np.float64).ravel()
+    lo = np.asarray(lower, dtype=np.float64).ravel()
+    hi = np.asarray(upper, dtype=np.float64).ravel()
+    if not (med.size == lo.size == hi.size):
+        msg = f"loading arrays differ in length: {med.size}, {lo.size}, {hi.size}"
+        raise ValueError(msg)
+    xpos = np.arange(med.size)
+    mask = (
+        np.zeros(med.size, dtype=bool)
+        if controls is None
+        else np.asarray(controls, dtype=bool).ravel()
+    )
+    if mask.size != med.size:
+        msg = f"controls has {mask.size} entries for {med.size} wells"
+        raise ValueError(msg)
+    colours = ["C2" if is_control else "C0" for is_control in mask]
+    ax.errorbar(
+        xpos,
+        med,
+        yerr=np.vstack([med - lo, hi - med]),
+        fmt="o",
+        ms=4,
+        capsize=1.5,
+        ls="none",
+        ecolor="0.6",
+    )
+    ax.scatter(xpos, med, c=colours, s=22, zorder=3)
+    ax.axhline(1.0, color="0.5", lw=0.8, ls="--")
+    if mask.any():
+        ctrl = med[mask]
+        ax.axhspan(
+            ctrl.mean() * np.exp(-float(np.std(np.log(ctrl)))),
+            ctrl.mean() * np.exp(float(np.std(np.log(ctrl)))),
+            color="C2",
+            alpha=0.10,
+            lw=0,
+            label=f"control spread ({ctrl.size} well{'' if ctrl.size == 1 else 's'})",
+        )
+        ax.legend(fontsize=7, frameon=False)
+    if wells and len(wells) == med.size:
+        ax.set_xticks(xpos)
+        ax.set_xticklabels([str(w) for w in wells], rotation=90, fontsize=5)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel("relative protein factor")
+    # one title, left: `set_title(..., loc="left")` after a centred title adds a
+    # second artist instead of moving the first
+    ax.set_title(title, loc="left", fontsize=9)
+
+
 def _draw_quench_protein(
     protein_ax: Axes,
     *,
@@ -1530,62 +1814,30 @@ def _draw_quench_protein(
     wells: Sequence[str],
 ) -> None:
     """Draw the per-well relative protein factor, with the zero-chloride spread."""
-    n_conc, n_rep = q_obs.shape
+    _n_conc, n_rep = q_obs.shape
     med_p = np.median(protein, axis=0)
     plo, phi = np.quantile(protein, [0.03, 0.97], axis=0)
-    xpos = np.arange(n_conc * n_rep)
     flat_med = med_p.ravel()
-    flat_lo, flat_hi = plo.ravel(), phi.ravel()
     # The controls are the *live* cells of the zero-chloride condition, not the
     # first n_rep slots: a ragged ladder has a hole in that row, and padding can
     # sit anywhere in it. `ctrl_mask` is the only definition that survives both.
     ctrl_mask = np.zeros(flat_med.size, dtype=bool)
     ctrl_mask[:n_rep] = np.isfinite(q_obs[0])
-    colours = ["C2" if c else "C0" for c in ctrl_mask]
-    protein_ax.errorbar(
-        xpos,
-        flat_med,
-        yerr=np.vstack([flat_med - flat_lo, flat_hi - flat_med]),
-        fmt="o",
-        ms=4,
-        capsize=1.5,
-        ls="none",
-        ecolor="0.6",
-    )
-    protein_ax.scatter(xpos, flat_med, c=colours, s=22, zorder=3)
-    protein_ax.axhline(1.0, color="0.5", lw=0.8, ls="--")
-    # the controls' own spread is the estimate, so mark it around the mean of
-    # the zero-chloride factors that exist rather than leaving the reader to
-    # eyeball them - and at the same wells the green markers name
-    ctrl = flat_med[ctrl_mask]
-    protein_ax.axhspan(
-        ctrl.mean() * np.exp(-float(np.std(np.log(ctrl)))),
-        ctrl.mean() * np.exp(float(np.std(np.log(ctrl)))),
-        color="C2",
-        alpha=0.10,
-        lw=0,
-        label=f"control spread ({ctrl.size} well{'' if ctrl.size == 1 else 's'})",
-    )
-    protein_ax.legend(fontsize=8)
     sig = float(np.median(sigma_protein))
-    # name the wells when the caller passed them in the ladder's own
-    # (condition, replicate) order: the panel is per well, and an index is not a
-    # well. Padding cells carry an empty label and are dropped.
-    if wells and len(wells) == xpos.size:
-        order = np.argsort(flat_med, kind="stable")
-        protein_ax.set_xticks(xpos[order])
-        protein_ax.set_xticklabels(
-            [str(wells[i]) for i in order], rotation=90, fontsize=5
-        )
-        protein_ax.set_xlabel("well, sorted by fitted factor (controls green)")
-    else:
-        protein_ax.set_xlabel("well (zero-Cl controls first, green)")
-    protein_ax.set_ylabel("relative protein factor")
-    protein_ax.set_title(
-        f"protein loading: sigma = {sig:.4f} "
-        f"({100 * sig:.1f} % CV), 94% "
-        f"[{np.quantile(sigma_protein, 0.03):.4f}, "
-        f"{np.quantile(sigma_protein, 0.97):.4f}]"
+    _draw_well_loading(
+        protein_ax,
+        wells=list(wells)[: flat_med.size],
+        median=flat_med,
+        lower=plo.ravel(),
+        upper=phi.ravel(),
+        controls=ctrl_mask,
+        title=(
+            f"protein loading: sigma = {sig:.4f} "
+            f"({100 * sig:.1f} % CV), 94% "
+            f"[{np.quantile(sigma_protein, 0.03):.4f}, "
+            f"{np.quantile(sigma_protein, 0.97):.4f}]"
+        ),
+        xlabel="well, in ladder order (0 mM first, controls green)",
     )
 
 
@@ -2082,7 +2334,7 @@ def plot_quench_summary(  # ruff: ignore[too-many-arguments]
     return path
 
 
-def plot_vanthoff_quench(  # ruff: ignore[too-many-arguments]
+def plot_vanthoff_quench(  # ruff: ignore[too-many-arguments, too-many-statements]
     path: Path,
     *,
     title: str,
@@ -2202,7 +2454,18 @@ def plot_vanthoff_quench(  # ruff: ignore[too-many-arguments]
             title=f"{temps[r]} C",
         )
 
-    side = gs[:, -1].subgridspec(3, 1, hspace=0.45)
+    side_units = {
+        "thermo": _side_panel_rows("thermo", n_temp),
+        "k_posterior": _side_panel_rows("k_posterior", n_temp),
+        "thermo_joint": _side_panel_rows("thermo_joint", n_temp),
+    }
+    side_span = min(n_temp, max(1, math.ceil(sum(side_units.values()) - 1e-9)))
+    side = gs[0:side_span, -1].subgridspec(
+        3,
+        1,
+        height_ratios=list(side_units.values()),
+        hspace=0.45,
+    )
     vh_ax = fig.add_subplot(side[0, 0])
     kelvin = np.array([float(t) + 273.15 for t in temps])
     inv = 1.0 / kelvin
@@ -2250,21 +2513,23 @@ def plot_vanthoff_quench(  # ruff: ignore[too-many-arguments]
         f"[{np.quantile(dh_kj, 0.03):.1f}, {np.quantile(dh_kj, 0.97):.1f}] kJ/mol",
         fontsize=9,
     )
-    vh_ax.legend(fontsize=6, frameon=False, loc="best")
-    vh_ax.text(
-        0.03,
-        0.03,
-        f"protein spread {np.median(sigma_protein):.3f}",
-        transform=vh_ax.transAxes,
-        fontsize=6,
-        va="bottom",
-    )
+    # loading spread belongs to the shared panels, not to the relation pane: in
+    # a half-height pane the inline text collided with the legend
+    vh_ax.legend(fontsize=6, frameon=False, loc="lower right")
     kd_ax = fig.add_subplot(side[1, 0])
     _draw_temperature_k_posteriors(kd_ax, kd_t, temps, axis_label="Kd (mM)")
     thermo_ax = fig.add_subplot(side[2, 0])
     _draw_thermodynamic_posterior(thermo_ax, dh_kj, entropy)
+    if n_temp >= _SQUARE_THERMO_TEMPS:
+        vh_ax.set_box_aspect(1)
+    thermo_ax.set_box_aspect(1)
     status = " — INTERVAL SCREEN FAILED" if screen_pass is False else ""
-    fig.suptitle(f"{title}: joint chloride quenching over temperature{status}")
+    # the loading spread belongs to the sample as a whole, so it goes in the
+    # title rather than into a half-height pane where it collided with the legend
+    fig.suptitle(
+        f"{title}: joint chloride quenching over temperature{status}; "
+        f"protein spread {np.median(sigma_protein):.3f}"
+    )
     if screen_message:
         fig.text(
             0.99,
@@ -2450,6 +2715,65 @@ def _draw_k_histogram(
     ax.set_ylabel("draw count")  # type: ignore[attr-defined]
 
 
+def _ridge_density(samples: np.ndarray, grid: np.ndarray) -> np.ndarray:
+    """Gaussian kernel density of one posterior on a fixed grid.
+
+    A histogram of a few hundred draws reads as a comb of discrete steps at
+    figure size, which says more about the bin width than about the posterior.
+    The density is therefore smoothed with a Gaussian whose width follows
+    Silverman's rule, so a narrow posterior stays narrow and a wide one stays
+    wide instead of acquiring the same visual width from a fixed kernel.
+
+    Parameters
+    ----------
+    samples : np.ndarray
+        ``(n_draw,)`` draws of the quantity, in plotting coordinates.
+    grid : np.ndarray
+        Monotone grid of at least two points on which to evaluate it.
+
+    Returns
+    -------
+    np.ndarray
+        Non-negative density on ``grid``, normalized to a peak of 1. Zero
+        outside the sampled range, so the ridge closes at both ends instead of
+        running to the panel edge.
+
+    Raises
+    ------
+    ValueError
+        With fewer than two finite draws or a degenerate grid.
+    """
+    from scipy.ndimage import gaussian_filter1d  # ruff: ignore[import-outside-top-level]
+
+    values = np.asarray(samples, dtype=np.float64).ravel()
+    values = values[np.isfinite(values)]
+    nodes = np.asarray(grid, dtype=np.float64).ravel()
+    if values.size < _MIN_JOINT_DRAWS or nodes.size < 2:  # ruff: ignore[magic-value-comparison] - a line needs 2
+        msg = (
+            "a posterior ridge needs at least "
+            f"{_MIN_JOINT_DRAWS} finite draws and two grid points, got "
+            f"{values.size} and {nodes.size}"
+        )
+        raise ValueError(msg)
+    step = float(nodes[1] - nodes[0])
+    edges = np.concatenate([[nodes[0] - step / 2], nodes + step / 2])
+    counts, _ = np.histogram(values, bins=edges)
+    q25, q75 = np.quantile(values, [0.25, 0.75])
+    spread = float(np.std(values))
+    iqr = float(q75 - q25)
+    # Silverman's rule, falling back to the SD when the interquartile range is
+    # zero (a posterior narrower than the grid step would divide by zero)
+    scale = min(spread, iqr / 1.34) if iqr > 0 else spread
+    bandwidth = 0.9 * scale * values.size ** (-0.2) if scale > 0 else 3.0 * step
+    smooth = gaussian_filter1d(
+        counts.astype(np.float64),
+        sigma=max(bandwidth / step, 1.0),
+        mode="constant",
+    )
+    peak = float(np.max(smooth))
+    return smooth / peak if peak > 0 else smooth
+
+
 def _draw_temperature_k_posteriors(
     ax: object,
     draws: np.ndarray,
@@ -2457,12 +2781,14 @@ def _draw_temperature_k_posteriors(
     *,
     axis_label: str,
 ) -> None:
-    """Draw one horizontal posterior ridge per temperature, with median and HDI.
+    """Draw one upper-half posterior ridge per temperature, with median and HDI.
 
-    The ridges use one common K axis and binning, so overlap is comparable
-    between temperatures. Unlike several narrow histograms stacked in a side
-    strip, each temperature has a named lane; the dot is the median and the
-    centre line is the 94 % interval.
+    Each lane is a half violin: the smoothed posterior rises *above* its
+    temperature's baseline and nothing is drawn below it, so a stack of
+    temperatures reads as a ridgeline plot rather than as a row of symmetric
+    blobs. All lanes share one K axis and one draw density, so the widths are
+    comparable; the dot is the median and the line at the baseline is the 94 %
+    interval.
     """
     values = np.asarray(draws, dtype=np.float64)
     if values.ndim != _POSTERIOR_K_NDIM or values.shape[1] != len(temps):
@@ -2475,29 +2801,34 @@ def _draw_temperature_k_posteriors(
     coordinate = np.log10(values) if is_log else values
     lo_axis = float(np.min(coordinate))
     hi_axis = float(np.max(coordinate))
-    span = hi_axis - lo_axis
-    pad = max(span * 0.06, abs(hi_axis) * 1e-6, 1e-9)
-    edges = np.linspace(lo_axis - pad, hi_axis + pad, 42)
-    centers = (edges[:-1] + edges[1:]) / 2.0
-    centers_display = np.power(10.0, centers) if is_log else centers
+    span = max(hi_axis - lo_axis, 1e-9)
+    grid = np.linspace(lo_axis - 0.08 * span, hi_axis + 0.08 * span, _RIDGE_GRID)
+    grid_display = np.power(10.0, grid) if is_log else grid
     colors = ["#4C78A8", "#F58518", "#54A24B", "#B279A2", "#E45756", "#72B7B2"]
     for i, _temp in enumerate(temps):
         lane = len(temps) - i - 1
-        hist, _ = np.histogram(coordinate[:, i], bins=edges)
-        smooth = np.convolve(hist.astype(np.float64), [0.25, 0.5, 0.25], mode="same")
-        ridge = smooth / max(float(np.max(smooth)), 1.0) * 0.34
         color = colors[i % len(colors)]
+        ridge = _ridge_density(coordinate[:, i], grid) * _RIDGE_HEIGHT
+        # upper half only: the baseline is the temperature's own lane
         ax.fill_between(  # type: ignore[attr-defined]
-            centers_display,
-            lane - ridge,
+            grid_display,
+            lane,
             lane + ridge,
             color=color,
             alpha=0.38,
             lw=0,
-            step="mid",
+        )
+        # the baseline is grey so the coloured 94 % segment on top of it shows
+        # its extent; in the lane's own colour the two lines merged
+        ax.plot(  # type: ignore[attr-defined]
+            [grid_display[0], grid_display[-1]],
+            [lane, lane],
+            color="0.72",
+            lw=0.7,
+            zorder=1,
         )
         lo, median, hi = np.quantile(values[:, i], [0.03, 0.5, 0.97])
-        ax.plot([lo, hi], [lane, lane], color=color, lw=1.5, zorder=3)  # type: ignore[attr-defined]
+        ax.plot([lo, hi], [lane, lane], color=color, lw=1.8, zorder=3)  # type: ignore[attr-defined]
         ax.scatter(  # type: ignore[attr-defined]
             [median],
             [lane],
@@ -2514,16 +2845,13 @@ def _draw_temperature_k_posteriors(
         ax.xaxis.set_major_formatter(FuncFormatter(_plain_log_label))  # type: ignore[attr-defined]
     ax.set_yticks(np.arange(len(temps)))  # type: ignore[attr-defined]
     ax.set_yticklabels([f"{temp} °C" for temp in reversed(temps)])  # type: ignore[attr-defined]
-    ax.set_ylim(-0.5, len(temps) - 0.5)  # type: ignore[attr-defined]
+    # room above the top lane for its ridge, and a little below the bottom one
+    ax.set_ylim(-0.1, len(temps) - 1 + _RIDGE_HEIGHT + 0.18)  # type: ignore[attr-defined]
     ax.set_xlabel(axis_label)  # type: ignore[attr-defined]
-    ax.set_title("Per-temperature posterior", fontsize=9)  # type: ignore[attr-defined]
-    ax.text(  # type: ignore[attr-defined]
-        0.02,
-        0.02,
-        "dot: median; line: 94% interval",
-        transform=ax.transAxes,  # type: ignore[attr-defined]
-        fontsize=6.5,
-        va="bottom",
+    # the key sits in the title: inside a short panel it landed on the lowest
+    # temperature's baseline
+    ax.set_title(  # type: ignore[attr-defined]
+        "Per-temperature posterior (dot median, line 94%)", fontsize=8
     )
 
 
@@ -2570,148 +2898,9 @@ def _draw_thermodynamic_posterior(
     ax.scatter([dh_q[1]], [ds_q[1]], marker="x", color="black", s=28, zorder=4)  # type: ignore[attr-defined]
     ax.set_xlabel("ΔH (kJ/mol)")  # type: ignore[attr-defined]
     ax.set_ylabel("ΔS (J/mol/K)")  # type: ignore[attr-defined]
-    ax.set_title(f"Joint thermodynamic posterior (r = {corr:+.2f})", fontsize=9)  # type: ignore[attr-defined]
-    ax.text(  # type: ignore[attr-defined]
-        0.02,
-        0.02,
-        f"94% marginal ranges: ΔH [{dh_q[0]:.1f}, {dh_q[2]:.1f}], "
-        f"ΔS [{ds_q[0]:.1f}, {ds_q[2]:.1f}]",
-        transform=ax.transAxes,  # type: ignore[attr-defined]
-        fontsize=5.8,
-        va="bottom",
-    )
-
-
-def _draw_kd_posteriors(  # ruff: ignore[too-many-arguments]
-    ax: object,
-    kd_t: np.ndarray,
-    temps: Sequence[str],
-    *,
-    ylim: tuple[float, float] | None = None,
-    alpha: float = 0.55,
-    stacked: bool = False,
-    density: bool = False,
-) -> None:
-    """Draw one Kd posterior per temperature as an overlapping stepped area.
-
-    K, not log K on the value axis: the panel is read against the Kd values the
-    table reports and against the van't Hoff line, which is linear in K. The
-    axis goes logarithmic only when the temperatures' Kd values span more than
-    a decade, where a linear axis would squash the smaller ones onto zero -
-    the same rule :func:`_k_scale` applies everywhere else.
-
-    The distributions are drawn as filled step areas overlapping one another,
-    not as grouped bars: the point is where two temperatures' Kd *distributions*
-    sit relative to each other, and an overlap is the honest picture of it.
-
-    Parameters
-    ----------
-    ax : object
-        Axes to draw into.
-    kd_t : np.ndarray
-        ``(n_draw, n_temp)`` Kd draws, mM.
-    temps : Sequence[str]
-        Temperature label per column. A ``"20.0"`` becomes ``"20.0 C"``.
-    ylim : tuple[float, float] | None
-        Shared vertical range, so this panel's Kd axis matches a van't Hoff
-        line drawn beside it.
-    alpha : float
-        Fill opacity, low enough to read the overlap.
-    stacked : bool
-        Draw the distributions as vertical, overlapping histograms on a
-        horizontal Kd axis instead of rotated ones. The temperature-tiled
-        whole-spectrum figure uses that orientation.
-    density : bool
-        Fill the histogram as solid bars rather than a stepped outline. The
-        outline of a sparse histogram reads as a staircase whose step width is
-        an artefact of the binning; solid bars read as a distribution, and at a
-        low alpha two overlapping temperatures still show where the bulk of
-        each lies.
-    """
-    colours = ["#7fa7cc", "#f0b27a", "#9ac48a", "#c39bd3"]
-    values = np.asarray(kd_t, dtype=np.float64)
-    lo_all = float(np.min(values))
-    hi_all = float(np.max(values))
-    pad = max((hi_all - lo_all) * 0.10, 1e-9)
-    # ~20 bins: enough to show the shape, coarse enough that a few hundred
-    # draws per temperature do not draw a comb
-    n_bins = 21 if density else 33
-    edges = np.linspace(lo_all - pad, hi_all + pad, n_bins)
-    for k in range(values.shape[1]):
-        label = f"{temps[k]} C"
-        counts, _ = np.histogram(values[:, k], bins=edges)
-        width = counts / counts.max() if counts.max() > 0 else counts
-        if density:
-            # solid bars on the same binning as the outline form, so the two
-            # temperatures are histograms of exactly the same bins
-            step_x = np.concatenate([[0.0], width])
-            step_x2 = np.concatenate([width, [0.0]])
-            colour = colours[k % len(colours)]
-            if stacked:
-                ax.fill_between(  # type: ignore[attr-defined]
-                    edges,
-                    step_x,
-                    step_x2,
-                    step="pre",
-                    color=colour,
-                    alpha=alpha,
-                    lw=0,
-                    label=label,
-                )
-            else:
-                ax.fill_betweenx(  # type: ignore[attr-defined]
-                    edges,
-                    step_x,
-                    step_x2,
-                    step="pre",
-                    color=colour,
-                    alpha=alpha,
-                    lw=0,
-                    label=label,
-                )
-            continue
-        step_x = np.concatenate([[0.0], width])
-        step_x2 = np.concatenate([width, [0.0]])
-        if stacked:
-            ax.fill_between(  # type: ignore[attr-defined]
-                edges,
-                step_x,
-                step_x2,
-                step="pre",
-                color=colours[k % len(colours)],
-                alpha=alpha,
-                lw=0,
-                label=label,
-            )
-        else:
-            ax.fill_betweenx(  # type: ignore[attr-defined]
-                edges,
-                step_x,
-                step_x2,
-                step="pre",
-                color=colours[k % len(colours)],
-                alpha=alpha,
-                lw=0,
-                label=label,
-            )
-    if stacked:
-        ax.set_xlabel("Kd (mM)")  # type: ignore[attr-defined]
-        ax.set_ylabel("draw count")  # type: ignore[attr-defined]
-        if _k_scale(values.ravel()) == "log":
-            from matplotlib.ticker import (  # ruff: ignore[import-outside-top-level]
-                FuncFormatter,
-            )
-
-            ax.set_xscale("log")  # type: ignore[attr-defined]
-            ax.xaxis.set_major_formatter(FuncFormatter(_plain_log_label))  # type: ignore[attr-defined]
-    else:
-        if ylim is not None:
-            ax.set_ylim(ylim)  # type: ignore[attr-defined]
-        ax.set_xlim(left=0.0)  # type: ignore[attr-defined]
-        ax.set_xlabel("draw count (normalized)")  # type: ignore[attr-defined]
-        ax.set_ylabel("Kd (mM)")  # type: ignore[attr-defined]
-    ax.set_title("K posterior", fontsize=9)  # type: ignore[attr-defined]
-    ax.legend(fontsize=7, loc="upper right", frameon=False)  # type: ignore[attr-defined]
+    # the 94 % bounds are the dotted lines; the numbers live in the K table, and
+    # printing them here made the text collide with the axis in a small pane
+    ax.set_title(f"dH-dS posterior (r = {corr:+.2f})", fontsize=8)  # type: ignore[attr-defined]
 
 
 def plot_posterior_residuals(  # ruff: ignore[too-many-arguments]

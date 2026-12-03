@@ -95,6 +95,8 @@ from clophfit.prtecan.export import export_data_fit
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from clophfit.prenspire import EnspireFile
+
 
 class _FlexChoice(click.Choice):
     """click.Choice that also accepts underscores in place of hyphens."""
@@ -1028,6 +1030,11 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
             f"--scan selects whole scans for {sorted(scan_methods)}; "
             f"--method {method} takes its readouts from -b/--bands or from no scan at all"
         )
+    if scans:
+        try:
+            _require_requested_scans(ef, scans)
+        except EnspireInputError as err:
+            ctx.fail(str(err))
     qc_methods = {
         "global",
         "global-bayes",
@@ -1636,6 +1643,38 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
         raise click.UsageError(str(err)) from err
     except EnspireRunError as err:
         raise click.ClickException(str(err)) from err
+
+
+def _require_requested_scans(ef: EnspireFile, scans: Sequence[str]) -> None:
+    """Refuse a ``--scan`` the export does not measure, instead of dropping it.
+
+    ``sample_spectra`` selects the scans whose band names were asked for and
+    silently omits any it cannot find. On the E2GFP temperature series - an
+    excitation scan only - ``--scan em420`` therefore fitted exactly the same
+    data as no option at all while the command line claimed two readouts, and a
+    reader would compare that fit against one made with a real emission scan.
+    The export's measurements name the scan they make, so the missing one can be
+    reported before the fit runs.
+    """
+    from clophfit.prenspire.spectral_run import scan_name  # ruff: ignore[import-outside-top-level]
+
+    present = {scan_name(ef, label) for label in ef.measurements}
+    wanted = {"exc": "excitation", "em420": "emission 420", "em278": "emission 278"}
+    missing = [
+        scan
+        for scan in dict.fromkeys(scans)
+        if not any(name.startswith(wanted[scan]) for name in present)
+    ]
+    if not missing:
+        return
+    measured = ", ".join(sorted({name.split(" ")[0] for name in present})) or "none"
+    detail = ", ".join(f"--scan {scan} ({wanted[scan]})" for scan in missing)
+    msg = (
+        f"{detail} was requested, but this export does not measure it: it has "
+        f"{measured} scans only. Dropping the option silently would fit the "
+        "same data as a run without it"
+    )
+    raise EnspireInputError(msg)
 
 
 def _temperature_sample_partition(

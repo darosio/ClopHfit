@@ -668,14 +668,6 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
             else:
                 idx = well_groups(panel_wells)
                 pooled_x[sample][entry_temp] = axis[np.clip(idx, 0, axis.size - 1)]
-        trace.to_netcdf(out_dir / f"{stem}_{sample}_{output_method}.nc")
-        if residual_plots:
-            _plot_vanthoff_global_well_scale(
-                out_dir / f"{stem}_{sample}_{output_method}_wells.pdf",
-                sample=sample,
-                entries=entries,
-                trace=trace,
-            )
         dh = np.asarray(trace.posterior["dH_J_mol"].values).reshape(-1)
         ds = np.asarray(trace.posterior["dS_J_molK"].values).reshape(-1)
         thermo_data[sample] = _new_thermo(
@@ -705,6 +697,7 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
         thermo_data[sample]["screen_pass"] = screen_pass
         thermo_data[sample]["screen_message"] = screen_message
         isosbestic_points[sample] = _isosbestic_points(trace, entries)
+        fitted: dict[str, Any] = {}
         for key, panel in entries:
             temp = panel.title.rsplit(" at ", 1)[-1]
             draws_k = np.asarray(trace.posterior[f"K_{temp}"].values).reshape(-1)
@@ -767,7 +760,18 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
                 species=species,
                 well_scale=np.median(amplitude, axis=0),
             )
-            all_panels.append(replace(panel, fit=posterior_fit))
+            fitted[key] = replace(panel, fit=posterior_fit)
+            all_panels.append(fitted[key])
+        trace.to_netcdf(out_dir / f"{stem}_{sample}_{output_method}.nc")
+        if residual_plots:
+            _write_joint_residuals(
+                out_dir / f"{stem}_{sample}_{output_method}_residuals.pdf",
+                sample=sample,
+                fitted=fitted,
+                trace=trace,
+                pooled_x=pooled_x.get(sample, {}),
+                pooled_x_span=pooled_x_span.get(sample, {}),
+            )
         for temp in temps:
             draws_k = np.asarray(trace.posterior[f"K_{temp}"].values).reshape(-1)
             # The sampler's verdict belongs on the console line, not only in
@@ -808,87 +812,66 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
     )
 
 
-def _plot_vanthoff_global_well_scale(
+def _write_joint_residuals(  # ruff: ignore[too-many-arguments]
     path: Path,
     *,
     sample: str,
-    entries: Sequence[Any],
+    fitted: Mapping[str, Any],
     trace: object,
-) -> Path | None:
-    """Draw the per-well amplitude each temperature's fit inferred.
+    pooled_x: Mapping[str, np.ndarray],
+    pooled_x_span: Mapping[str, np.ndarray],
+) -> Path:
+    """Write the joint fit's shared panels and one residual page per temperature.
 
-    The whole-spectrum model gives every well one `amplitude` - the protein
-    actually pipetted into it, relative to the plate mean - free per
-    temperature. This is the quantity the quenching model reports as
-    ``protein_factor``, so plotting it here lets the two methods be compared on
-    the one number that describes the plate rather than the titration.
-
-    Parameters
-    ----------
-    path : Path
-        Where to write the figure.
-    sample : str
-        Sample name, for the title.
-    entries : Sequence[Any]
-        The ``(key, panel)`` pairs of this sample.
-    trace : object
-        The joint posterior.
-
-    Returns
-    -------
-    Path | None
-        The figure, or ``None`` when no amplitude could be read.
+    The loading is one draw per well for the whole run and the wells are the
+    same aliquots at each temperature, so drawing that panel per temperature
+    repeats an identical picture. :func:`plot_joint_residual_panels` puts it,
+    and each temperature's latent axis, on a first page, then one residual page
+    per temperature.
     """
-    import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
+    from clophfit.prenspire.figures import (  # ruff: ignore[import-outside-top-level]
+        plot_joint_residual_panels,
+    )
 
     post = trace.posterior  # type: ignore[attr-defined]
-    per_temp: dict[str, tuple[list[str], np.ndarray, np.ndarray]] = {}
+    entries = list(fitted.items())
+    first_key, first_panel = entries[0]
+    wells = list(first_panel.wells or ())
+    # every temperature's view of the shared loading is the same variable, so
+    # the first group's draws give its posterior and interval
+    amp_draws = np.asarray(
+        post[f"amplitude_{first_key}"].values, dtype=np.float64
+    ).reshape(-1, len(wells))
+    amplitude = np.median(amp_draws, axis=0)
+    amplitude_span = np.vstack([
+        amplitude - np.quantile(amp_draws, 0.03, axis=0),
+        np.quantile(amp_draws, 0.97, axis=0) - amplitude,
+    ])
+    axis_by_temp = {}
     for _key, panel in entries:
+        # the pooled axis is keyed by temperature, not by the panel's group key:
+        # the figure labels its lanes with the temperature
         temp = panel.title.rsplit(" at ", 1)[-1]
-        # `amplitude_` is the normalised scale (mean 1); `amplitude_raw_` is
-        # the pre-division draw and would show the temperature's brightness,
-        # not the well's loading
-        matches = [
-            v
-            for v in post.data_vars
-            if str(v).startswith("amplitude_")
-            and not str(v).startswith("amplitude_raw_")
-            and temp in str(v)
-        ]
-        if not matches:
-            continue
-        draws = np.asarray(post[matches[0]].values).reshape(-1, len(panel.wells or ()))
-        if draws.shape[1] == 0:
-            continue
-        per_temp[temp] = (
-            list(panel.wells or ()),
-            np.median(draws, axis=0),
-            np.quantile(draws, 0.97, axis=0) - np.quantile(draws, 0.03, axis=0),
+        median = np.asarray(pooled_x.get(temp, np.empty(0)), dtype=np.float64)
+        span = np.asarray(pooled_x_span.get(temp, np.empty((2, 0))), dtype=np.float64)
+        if median.size == len(wells) and span.shape == (2, len(wells)):
+            axis_by_temp[temp] = (median, span)
+    rows = [
+        (
+            panel.title.rsplit(" at ", 1)[-1],
+            panel.spectra,
+            panel.fit,
+            panel.wells or (),
+            panel.x,
         )
-    if not per_temp:
-        return None
-    fig, ax = plt.subplots(figsize=(7.0, 3.6), constrained_layout=True)
-    temps = sorted(per_temp, key=float)
-    n = max(len(per_temp[t][0]) for t in temps)
-    x = np.arange(n)
-    width = 0.8 / max(len(temps), 1)
-    for i, temp in enumerate(temps):
-        _wells, med, span = per_temp[temp]
-        ax.bar(
-            x[: len(med)] + (i - (len(temps) - 1) / 2) * width,
-            med,
-            width=width,
-            yerr=span / 2,
-            capsize=1.5,
-            label=f"{temp} C",
-            alpha=0.85,
-        )
-    ax.axhline(1.0, color="0.5", lw=0.8, ls="--")
-    ax.set_xticks(x[:n])
-    ax.set_xticklabels(per_temp[temps[0]][0], rotation=90, fontsize=6)
-    ax.set_ylabel("per-well amplitude")
-    ax.set_title(f"{sample}: protein loading per well, per temperature")
-    ax.legend(fontsize=8)
-    fig.savefig(path, bbox_inches="tight")
-    plt.close(fig)
-    return path
+        for _key, panel in entries
+    ]
+    return plot_joint_residual_panels(
+        path,
+        title=sample,
+        wells=wells,
+        amplitude=amplitude,
+        amplitude_span=amplitude_span,
+        axis_by_temp=axis_by_temp,
+        rows=rows,
+    )

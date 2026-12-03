@@ -612,6 +612,38 @@ def test_prenspire_emission_only_auto_uses_excitation_isosbestic(
     assert table.scans.eq("emission 420").all()
 
 
+def test_prenspire_scan_refuses_a_scan_the_export_does_not_measure(
+    tmp_path: Path, runner: CliRunner
+) -> None:
+    """A requested scan that is absent must fail, not be dropped.
+
+    ``sample_spectra`` selects the scans whose bands were asked for and silently
+    omits any it cannot find, so ``--scan em420`` on an excitation-only export
+    fitted exactly the same data as a run without it while the command line
+    claimed a second readout.
+    """
+    data = tpath / "EnSpire"
+    note = tmp_path / "single_note.csv"
+    source = (data / "NTT-G10_note.csv").read_text().splitlines()
+    note.write_text(
+        "\n".join([source[0], *(line for line in source[1:] if ",20.0," in line)])
+        + "\n"
+    )
+    out = tmp_path / "E"
+    result = runner.invoke(
+        ppr,
+        [
+            "--out", str(out), "enspire",
+            str(data / "h148g-spettroC.csv"), str(note),
+            "--method", "global-bayes", "--scan", "exc", "--scan", "em420",
+            "--x-sigma", "0.1", "--draws", "20", "--chains", "1", "--cores", "1",
+        ],
+    )  # fmt: skip
+    assert result.exit_code != 0
+    assert "does not measure it" in result.output
+    assert "emission 420" in result.output
+
+
 def test_prenspire_scan_rejects_readout_band_names(
     tmp_path: Path, runner: CliRunner
 ) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from functools import partial
 from pathlib import Path
 
@@ -1000,6 +1001,183 @@ def test_global_temperature_panels_combine_rows_for_one_sample(tmp_path: Path) -
 
     assert out.exists()
     assert out.stat().st_size > 1000
+
+
+def test_ridge_density_smooths_without_moving_the_mode() -> None:
+    """The ridge is a kernel density, not a histogram of the draws.
+
+    A few hundred draws binned at figure resolution read as a comb, which says
+    more about the bin width than about the posterior. The density should be
+    smooth (no gaps between neighbouring grid points), non-negative, and peak
+    where the draws are.
+    """
+    from clophfit.prenspire.figures import (  # ruff: ignore[import-outside-top-level]
+        _ridge_density,  # ruff: ignore[import-private-name]
+    )
+
+    rng = np.random.default_rng(3)
+    draws = rng.normal(11.0, 0.6, 800)
+    grid = np.linspace(8.0, 14.0, 400)
+    density = _ridge_density(draws, grid)
+    assert density.min() >= 0.0
+    assert density.max() == pytest.approx(1.0)
+    assert grid[int(np.argmax(density))] == pytest.approx(11.0, abs=0.1)
+    assert (density > 0.05).sum() > 20, "the density should span the draws, not one bin"
+
+
+def test_ridge_density_rejects_a_singleton() -> None:
+    """One draw is not a distribution, and the failure names the reason."""
+    from clophfit.prenspire.figures import (  # ruff: ignore[import-outside-top-level]
+        _ridge_density,  # ruff: ignore[import-private-name]
+    )
+
+    with pytest.raises(ValueError, match="at least"):
+        _ridge_density(np.array([1.0]), np.linspace(0.0, 2.0, 10))
+
+
+def test_temperature_ridge_draws_only_the_upper_half() -> None:
+    """Nothing is filled below a temperature's baseline.
+
+    A symmetric violin repeats the same distribution below the lane, which
+    wastes the row and makes the stack read as blobs; the upper half alone is
+    the ridgeline. The check reads the drawn vertices rather than the intent.
+    """
+    import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
+
+    from clophfit.prenspire.figures import (  # ruff: ignore[import-outside-top-level]
+        _draw_temperature_k_posteriors,  # ruff: ignore[import-private-name]
+    )
+
+    rng = np.random.default_rng(5)
+    kd_t = np.stack([rng.normal(11.0, 0.5, 500), rng.normal(10.5, 0.5, 500)], axis=1)
+    fig, ax = plt.subplots()
+    _draw_temperature_k_posteriors(ax, kd_t, ["20.0", "37.0"], axis_label="Kd (mM)")
+    # lane n - 1 - i: 20 C at lane 1, 37 C at lane 0. Only the filled ridges
+    # carry data coordinates; a scatter's vertices are marker-space.
+    fills = [c for c in ax.collections if "FillBetween" in type(c).__name__]
+    lanes = [1.0, 0.0]
+    assert len(fills) == len(lanes)
+    for collection, lane in zip(fills, lanes, strict=True):
+        for path in collection.get_paths():
+            assert path.vertices[:, 1].min() >= lane - 1e-9, (
+                "the ridge was drawn below its baseline"
+            )
+            assert path.vertices[:, 1].max() > lane, "the ridge has no height"
+    plt.close(fig)
+
+
+def test_side_panel_rows_keep_the_thermodynamic_panes_to_one_row() -> None:
+    """A thermodynamic pane never asks for more than a titration row."""
+    from clophfit.prenspire.figures import (  # ruff: ignore[import-outside-top-level]
+        _side_panel_rows,  # ruff: ignore[import-private-name]
+    )
+
+    for n_temp in (2, 3, 6):
+        assert _side_panel_rows("thermo_joint", n_temp) <= 1.2
+        assert 1.0 <= _side_panel_rows("thermo", n_temp) <= 1.2
+    # the ridge lane count, not the figure size, sets its request
+    assert _side_panel_rows("k_posterior", 6) > _side_panel_rows("k_posterior", 2)
+
+
+def test_well_loading_labels_stay_with_their_own_points() -> None:
+    """The well name under a point must be that point's well.
+
+    The loading panel used to place ticks and labels sorted by fitted factor
+    while drawing the points in plate order, so every label but the first named
+    another well's factor - on a panel whose x axis claimed to be sorted. The
+    panel now draws and labels in one order, and this pins that: a deliberately
+    unsorted input must come back with the same names under the same values.
+    """
+    import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
+
+    from clophfit.prenspire.figures import (  # ruff: ignore[import-outside-top-level]
+        _draw_well_loading,  # ruff: ignore[import-private-name]
+    )
+
+    wells = ["B01", "A01", "C02"]
+    median = np.array([5.0, 1.0, 3.0])
+    fig, ax = plt.subplots()
+    _draw_well_loading(
+        ax,
+        wells=wells,
+        median=median,
+        lower=median - 0.1,
+        upper=median + 0.1,
+        title="loading",
+    )
+    labels = [text.get_text() for text in ax.get_xticklabels()]
+    assert labels == wells, "labels were reordered away from their points"
+    # the scatter carries the same order as the labels
+    offsets = ax.collections[-1].get_offsets()
+    assert np.allclose(offsets[:, 1], median)
+    ticks = ax.get_xticks()
+    assert np.allclose(ticks, np.arange(len(wells)))
+    plt.close(fig)
+
+
+def test_well_column_order_groups_replicates() -> None:
+    """Wells are ordered by plate column, so the replicates of a level are adjacent."""
+    from clophfit.prenspire.figures import (  # ruff: ignore[import-outside-top-level]
+        _well_column_order,  # ruff: ignore[import-private-name]
+    )
+
+    wells = ["A03", "C01", "B03", "A01", "B01", "C03"]
+    ordered = [wells[i] for i in _well_column_order(wells)]
+    assert ordered[:3] == ["A01", "B01", "C01"]
+    assert ordered[3:] == ["A03", "B03", "C03"]
+
+
+def test_joint_residual_document_puts_shared_panels_first(tmp_path: Path) -> None:
+    """One document per sample: shared loading and axis, then a page per temperature.
+
+    The joint fit infers one loading per well for the whole run, so a
+    per-temperature residual figure would repeat an identical loading panel and
+    imply it belongs to that page. The joint document carries the shared panels
+    once, then each temperature's residuals. Page count is the contract here:
+    1 + n_temp.
+    """
+    from clophfit.prenspire.figures import (  # ruff: ignore[import-outside-top-level]
+        plot_joint_residual_panels,
+    )
+
+    eff = EnspireFile(DATA / "G10.csv")
+    note = Note(DATA / "NTT-G10_note.csv").note
+    run = fit_titrations_spectral(eff, note, buffer=True)
+    panels = sorted(
+        run.panels.values(), key=lambda p: float(p.title.rsplit(" at ", 1)[-1])
+    )
+    wells = list(panels[0].wells or ())
+    n_well = len(wells)
+    rng = np.random.default_rng(9)
+    out = plot_joint_residual_panels(
+        tmp_path / "joint_residuals.pdf",
+        title="NTT-G10",
+        wells=wells,
+        amplitude=rng.lognormal(0.0, 0.05, n_well),
+        amplitude_span=np.abs(rng.normal(0.01, 0.002, (2, n_well))),
+        axis_by_temp={
+            panel.title.rsplit(" at ", 1)[-1]: (
+                np.asarray(panel.x, dtype=float),
+                np.abs(rng.normal(0.02, 0.005, (2, n_well))),
+            )
+            for panel in panels
+        },
+        rows=[
+            (
+                panel.title.rsplit(" at ", 1)[-1],
+                panel.spectra,
+                panel.fit,
+                list(panel.wells or ()),
+                panel.x,
+            )
+            for panel in panels
+        ],
+    )
+    assert out.exists()
+    pages = re.findall(rb"/Type\s*/Page\b", out.read_bytes())
+    assert len(pages) == 1 + len(panels), (
+        f"{len(pages)} pages for {len(panels)} temperatures"
+    )
 
 
 def test_bounded_two_state_solve_matches_scipy_nnls() -> None:
