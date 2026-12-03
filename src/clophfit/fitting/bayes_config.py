@@ -27,6 +27,19 @@ ContaminationFracPrior = float | Mapping[str, float]
 _MIN_CONTAMINATION_FRAC_PRIOR = 1e-3
 _MAX_CONTAMINATION_FRAC_PRIOR = 0.5
 
+#: The NUTS backend the package's own samplers declare explicitly.
+#:
+#: ``pm.sample`` treats an unset ``nuts_sampler`` as "use nutpie if it is
+#: installed", and nutpie is a hard dependency here, so leaving the argument
+#: out makes the backend a property of the environment rather than of the
+#: model. Naming it keeps a run reproducible on a host without nutpie and
+#: makes each entry point's choice reviewable. It is also
+#: :attr:`SamplerConfig.nuts_sampler`'s default: nutpie's warmup and low-rank
+#: mass adaptation are what carry the multi-well latent-x geometry the
+#: whole-spectrum and van't Hoff fitters share. ``prenspire.bands`` asks for
+#: ``"pymc"`` instead and says so at its call site.
+NUTS_SAMPLER = "nutpie"
+
 
 def _validate_robust_likelihood(robust_likelihood: RobustLikelihood) -> None:
     """Validate the robust likelihood selector."""
@@ -118,7 +131,7 @@ class SamplerConfig:
     """
 
     n_samples: int = 2000
-    nuts_sampler: str = "nutpie"
+    nuts_sampler: str = NUTS_SAMPLER
     n_tune: int | None = None
     target_accept: float | None = None
     max_treedepth: int | None = None

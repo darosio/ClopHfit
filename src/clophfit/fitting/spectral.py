@@ -37,7 +37,8 @@ without that column and limits the shift on a denatured plate to 0.13 pH (1.34 w
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -45,23 +46,25 @@ import pandas as pd
 import pymc as pm  # type: ignore[import-untyped]
 import pytensor.tensor as pt
 import xarray as xr
+from scipy.constants import R
 from scipy.interpolate import BSpline
 from scipy.optimize import least_squares
 from scipy.special import logsumexp
 from scipy.stats import chi2
 
+from clophfit.clophfit_types import ArrayF
 from clophfit.fitting.bayes import XPool, create_x_true_pooled
-from clophfit.fitting.models import binding_1site
+from clophfit.fitting.bayes_config import NUTS_SAMPLER
+from clophfit.fitting.models import binding_1site, kd_bounds
 
 SpeciesInit = Literal["edges", "iterated", "prefit"]
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     import arviz as az  # type: ignore[import-untyped]
     from numpy.typing import ArrayLike
 
-    from clophfit.clophfit_types import ArrayF
 
 _GRID_POINTS = 61
 _MIN_BASIS = 8  # a cubic spline basis needs a handful of coefficients to bend
@@ -70,6 +73,7 @@ _WEIGHT_PASSES = 3
 _AMPLITUDE_ITERATIONS = 50
 _AMPLITUDE_TOL = 1e-7
 _MIN_GLOBAL_WELLS = 4
+_MIN_GLOBAL_TEMPS = 2
 
 
 @dataclass(frozen=True)
@@ -141,6 +145,583 @@ class SpectralFit:
     well_rms: dict[str, ArrayF]
     se_boot: float = np.nan
     ci_boot: tuple[float, float] = (np.nan, np.nan)
+
+
+@dataclass(frozen=True)
+class GlobalVanthoffFit:
+    """Shared thermodynamic fit to temperature-specific whole spectra."""
+
+    a: float
+    b: float
+    se_a: float
+    se_b: float
+    k_by_temp: dict[str, tuple[float, float]]
+    fits: dict[str, SpectralFit]
+    dh_j_mol: float
+    ds_j_molk: float
+
+
+_VanthoffGroup = tuple[
+    str, ArrayF, Mapping[str, tuple[ArrayF, ArrayF]], bool, SpectralFit
+]
+
+
+def _vanthoff_groups(
+    groups: Mapping[str, _VanthoffGroup],
+) -> bool:
+    """Validate a van't Hoff group set and report whether it is a pH titration."""
+    if len({group[0] for group in groups.values()}) < _MIN_GLOBAL_TEMPS:
+        msg = "a global van't Hoff fit needs at least two temperatures"
+        raise ValueError(msg)
+    if len({group[3] for group in groups.values()}) != 1:
+        msg = "a global van't Hoff fit cannot mix pH and ligand axes"
+        raise ValueError(msg)
+    return next(iter(groups.values()))[3]
+
+
+def _vanthoff_coordinates(
+    groups: Mapping[str, _VanthoffGroup],
+) -> tuple[dict[str, float], float]:
+    """Per-temperature 1000/T coordinate and its centre (the mean temperature)."""
+    values = {temp: 1000.0 / (float(temp) + 273.15) for temp, *_ in groups.values()}
+    center = float(np.mean(list(values.values())))
+    return {temp: value - center for temp, value in values.items()}, center
+
+
+def _vanthoff_start(
+    groups: Mapping[str, _VanthoffGroup],
+    coordinate: Mapping[str, float],
+    *,
+    is_ph: bool,
+) -> tuple[float, float]:
+    """Least-squares (intercept, slope) of the initial K against temperature."""
+    start_pk = {
+        temp: (fit.K if is_ph else float(np.log10(fit.K)))
+        for temp, _x, _spectra, _kind, fit in groups.values()
+    }
+    temps = sorted(start_pk, key=float)
+    slope, intercept = np.polyfit(
+        [coordinate[temp] for temp in temps],
+        [start_pk[temp] for temp in temps],
+        deg=1,
+    )
+    return float(intercept), float(slope)
+
+
+def _vanthoff_thermo(
+    a: float,
+    b: float,
+    center: float,
+    *,
+    is_ph: bool,
+) -> tuple[float, float]:
+    """DH [J/mol] and dS [J/(mol K)] of ``pk = a + b * (1000/T - center)``."""
+    sign = 1.0 if is_ph else -1.0
+    dh = sign * np.log(10.0) * R * b * 1000.0
+    ds = -sign * np.log(10.0) * R * (a - b * center)
+    return float(dh), float(ds)
+
+
+def fit_spectra_vanthoff_global(
+    groups: Mapping[str, _VanthoffGroup],
+    *,
+    well_scale: bool = True,
+) -> GlobalVanthoffFit:
+    """Jointly fit whole-spectrum titrations with one van't Hoff relation.
+
+    Species spectra are projected separately for each temperature, while the
+    thermodynamic coefficients are shared across all temperatures. With
+    ``well_scale=False``, the fit uses absolute signal amplitudes to identify K;
+    with ``well_scale=True``, each well gets a free amplitude. For a dark-bound
+    titration, a free amplitude can absorb the concentration-dependent signal
+    decline and make K unidentifiable unless the spectra also change shape.
+    """
+    is_ph = _vanthoff_groups(groups)
+    coordinate, center = _vanthoff_coordinates(groups)
+    rows = list(groups.items())
+    y_by_key: dict[str, dict[str, ArrayF]] = {}
+    for key, (_temp, x, spectra, _is_ph, _fit) in rows:
+        xa = np.asarray(x, dtype=np.float64)
+        y_by_key[key] = {}
+        for label, (_lam, values) in spectra.items():
+            ya = np.asarray(values, dtype=np.float64)
+            good = np.all(np.isfinite(ya), axis=1)
+            if good.any():
+                y_by_key[key][label] = ya[good]
+        if xa.size < _MIN_GLOBAL_WELLS or not y_by_key[key]:
+            msg = f"{key} has too few usable wells or spectra"
+            raise ValueError(msg)
+
+    start = _vanthoff_start(groups, coordinate, is_ph=is_ph)
+    model = _Model(acid_state=False, fit_hill=False, well_scale=well_scale)
+
+    def residual(theta: ArrayF) -> ArrayF:
+        a, b = (float(v) for v in theta)
+        parts: list[ArrayF] = []
+        for key, (temp, x, _spectra, _is_ph, _fit) in rows:
+            pk = a + b * coordinate[temp]
+            k = pk if is_ph else 10.0**pk
+            fractions = _fractions(
+                np.asarray(x, dtype=np.float64),
+                np.asarray([k]),
+                model,
+                is_ph=is_ph,
+            )
+            _, errors, _ = _project(
+                fractions,
+                list(y_by_key[key].values()),
+                well_scale=well_scale,
+            )
+            parts.extend(error.ravel() for error in errors)
+        return np.concatenate(parts)
+
+    result = least_squares(residual, np.asarray(start, dtype=np.float64), x_scale="jac")
+    a, b = (float(v) for v in result.x)
+    jac = np.asarray(result.jac, dtype=np.float64)
+    dof = max(result.fun.size - 2, 1)
+    covariance = np.linalg.pinv(jac.T @ jac) * float(result.fun @ result.fun) / dof
+    se_a, se_b = (float(np.sqrt(max(covariance[i, i], 0.0))) for i in range(2))
+    dh, ds = _vanthoff_thermo(a, b, center, is_ph=is_ph)
+    fits: dict[str, SpectralFit] = {}
+    k_by_temp: dict[str, tuple[float, float]] = {}
+    for key, (temp, x, _spectra, _is_ph, initial) in rows:
+        pk = a + b * coordinate[temp]
+        se_pk = float(
+            np.sqrt(
+                max(
+                    covariance[0, 0]
+                    + 2.0 * coordinate[temp] * covariance[0, 1]
+                    + coordinate[temp] ** 2 * covariance[1, 1],
+                    0.0,
+                )
+            )
+        )
+        k = pk if is_ph else 10.0**pk
+        se = se_pk if is_ph else k * np.log(10.0) * se_pk
+        fractions = _fractions(
+            np.asarray(x, dtype=np.float64), np.asarray([k]), model, is_ph=is_ph
+        )
+        species, _residuals, well_scales = _project(
+            fractions,
+            list(y_by_key[key].values()),
+            well_scale=well_scale,
+        )
+        labels = list(y_by_key[key])
+        fits[key] = replace(
+            initial,
+            K=k,
+            se=se,
+            species=dict(zip(labels, species, strict=True)),
+            well_scale=well_scales,
+        )
+        k_by_temp[temp] = (k, se)
+    return GlobalVanthoffFit(a, b, se_a, se_b, k_by_temp, fits, dh, ds)
+
+
+def _mean_replicate_groups(
+    groups: Mapping[str, _VanthoffGroup],
+    strata: Mapping[str, Sequence[object]],
+) -> dict[str, _VanthoffGroup]:
+    """Average replicate spectra within each stratum (nominal titrant level)."""
+    averaged: dict[str, _VanthoffGroup] = {}
+    for key, (temp, x, spectra, is_ph, initial) in groups.items():
+        labels = np.asarray(list(strata[key]), dtype=object)
+        if labels.size != x.size:
+            msg = f"strata for {key} has {labels.size} labels for {x.size} wells"
+            raise ValueError(msg)
+        buckets = [np.flatnonzero(labels == label) for label in dict.fromkeys(labels)]
+        x_mean = np.asarray([np.mean(x[idx]) for idx in buckets], dtype=np.float64)
+        mean_spectra = {
+            scan: (
+                lam,
+                np.column_stack([np.mean(y[:, idx], axis=1) for idx in buckets]),
+            )
+            for scan, (lam, y) in spectra.items()
+        }
+        averaged[key] = (
+            temp,
+            x_mean,
+            mean_spectra,
+            is_ph,
+            replace(initial, n_wells=len(buckets)),
+        )
+    return averaged
+
+
+def fit_spectra_vanthoff_global_boot(  # ruff: ignore[too-many-arguments]
+    groups: Mapping[str, _VanthoffGroup],
+    *,
+    n_boot: int,
+    seed: int = 0,
+    strata: Mapping[str, Sequence[object]] | None = None,
+    average_repeats: bool = False,
+    well_scale: bool = True,
+) -> tuple[GlobalVanthoffFit, dict[str, ArrayF], ArrayF]:
+    """Bootstrap the joint van't Hoff fit by resampling whole wells.
+
+    The independent unit is the well, not the wavelength: each replicate
+    resamples entire wells with replacement, within every temperature group,
+    and refits the pooled parameters (a, b). ``strata`` holds the per-well
+    stratum label (e.g. the plate column) for each group key, keeping every
+    replicate spanning the whole titration axis; a key absent from ``strata``
+    is pooled. A replicate leaving a group with fewer than four distinct
+    wells is discarded.
+
+    The interval is the spread of the bootstrap K values, not the naive
+    covariance: the naive scale is the pooled residual sum of squares, so one
+    broken well inflates the error of every temperature at once.
+
+    Parameters
+    ----------
+    groups : Mapping[str, _VanthoffGroup]
+        Temperature groups as in :func:`fit_spectra_vanthoff_global`.
+    n_boot : int
+        Number of bootstrap replicates.
+    seed : int
+        Seed, so the interval reproduces run to run.
+    strata : Mapping[str, Sequence[object]] | None
+        Group key to per-well stratum labels, e.g. the plate column.
+    average_repeats : bool
+        Average spectra within each stratum before each fit; requires ``strata``.
+    well_scale : bool
+        Fit a free amplitude per well. Disable when protein amounts are controlled
+        and absolute signal carries information about K.
+
+    Returns
+    -------
+    tuple[GlobalVanthoffFit, dict[str, ArrayF], ArrayF]
+        The point estimate, K draws per group key, and the bootstrap draws of
+        enthalpy in J/mol. Each replicate that passes the well-count check
+        contributes one enthalpy draw; empty when none were usable.
+
+    Raises
+    ------
+    ValueError
+        If ``average_repeats`` is true and ``strata`` is not provided.
+    """
+    if average_repeats and strata is None:
+        msg = "averaging repeats requires strata identifying nominal titrant levels"
+        raise ValueError(msg)
+    best_groups = (
+        _mean_replicate_groups(groups, strata) if average_repeats and strata else groups
+    )
+    best = fit_spectra_vanthoff_global(best_groups, well_scale=well_scale)
+    rng = np.random.default_rng(seed)
+    draws: dict[str, list[float]] = {key: [] for key in groups}
+    dh_draws: list[float] = []
+    for _ in range(n_boot):
+        resampled: dict[str, _VanthoffGroup] = {}
+        sampled_strata: dict[str, Sequence[object]] = {}
+        for key, (temp, x, spectra, is_ph, fit) in groups.items():
+            if strata is not None and (labels := strata.get(key)) is not None:
+                lab = np.asarray(list(labels), dtype=object)
+                if lab.size != x.size:
+                    # a note can name more wells than the export measures (blank
+                    # plate rows are dropped); an unaligned stratum would index
+                    # past the spectra and silently resample the wrong wells
+                    msg = f"strata for {key} has {lab.size} labels for {x.size} wells"
+                    raise ValueError(msg)
+                buckets = [np.flatnonzero(lab == b) for b in dict.fromkeys(lab)]
+                buckets = [b for b in buckets if b.size]
+            else:
+                buckets = [np.arange(x.size)]
+            idx = np.concatenate([
+                rng.choice(b, size=b.size, replace=True) for b in buckets
+            ])
+            if np.unique(idx).size < _MIN_GLOBAL_WELLS:
+                break
+            if strata is not None and key in strata:
+                sampled_strata[key] = np.asarray(list(strata[key]), dtype=object)[idx]
+            resampled[key] = (
+                temp,
+                x[idx],
+                {label: (lam, y[:, idx]) for label, (lam, y) in spectra.items()},
+                is_ph,
+                fit,
+            )
+        else:
+            fit_groups = (
+                _mean_replicate_groups(resampled, sampled_strata)
+                if average_repeats and strata
+                else resampled
+            )
+            result = fit_spectra_vanthoff_global(fit_groups, well_scale=well_scale)
+            dh_draws.append(result.dh_j_mol)
+            for key, (temp, _x, _spectra, _is_ph, _fit) in groups.items():
+                draws[key].append(result.k_by_temp[temp][0])
+    return (
+        best,
+        {key: np.asarray(vals, dtype=np.float64) for key, vals in draws.items()},
+        np.asarray(dh_draws, dtype=np.float64),
+    )
+
+
+def fit_spectra_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-statements, too-many-branches, complex-structure]
+    groups: Mapping[str, _VanthoffGroup],
+    *,
+    x_sigmas: Mapping[str, float],
+    species_basis: int | None = 24,
+    species_min: float | None = None,
+    x_pool: XPool = "free",
+    x_groups: Mapping[str, Sequence[int]] | None = None,
+    well_keys: Mapping[str, Sequence[str]] | None = None,
+    seed: int = 0,
+    draws: int = 1000,
+    chains: int = 4,
+    cores: int | None = None,
+    target_accept: float = 0.9,
+) -> az.InferenceData:
+    """Sample a joint raw-spectrum van't Hoff model across temperatures.
+
+    ``species_basis`` gives the species spectra a clamped cubic B-spline basis
+    instead of one free value per wavelength. It is not a convenience: two
+    temperatures of a 226-wavelength scan sample ~900 nearly redundant species
+    values at full resolution and the sampler does not move (bulk ESS of K in
+    the single digits at 2000 x 4), while 24 coefficients reach the hundreds.
+    ``None`` restores the historical parameterization.
+
+    ``species_min`` bounds every species spectrum below, in normalized units.
+    Unlike the whole-spectrum fitters, where a floor can only censor the draws
+    after sampling (the species are integrated out), here it enters the model:
+    the coefficients are drawn from a truncated prior on a B-spline basis that
+    keeps the partition of unity, so a non-negative coefficient vector gives a
+    non-negative spectrum exactly and the posterior is the constrained one.
+    ``None`` leaves the species unbounded.
+
+    ``x_pool`` and ``x_groups`` shape the latent titrant axis exactly as they do
+    for the single-temperature fits: ``free`` gives every well its own truth,
+    ``shared`` gives the wells of one replicate group a single one, and
+    ``partial`` shares a group truth while inferring how far a well may still
+    deviate. The pooled structures matter more here than there, because the
+    well's pH is a property of the well and is measured once per temperature -
+    a freely moving axis at two temperatures can absorb a loading difference and
+    show up as a spurious slope.
+
+    ``well_keys`` names the wells of each temperature group, in the order its
+    spectra are stacked. The protein factor is one draw per *well*, so the
+    groups must be aligned by label: the notes of this campaign list the same
+    wells in the same order at every temperature, but relying on that would
+    silently permute the loading across wells - and, through it, bend the van't
+    Hoff slope - for any note that did not. A missing or duplicated label raises
+    instead of fitting a different model.
+    """
+    is_ph = _vanthoff_groups(groups)
+    if set(groups) - set(x_sigmas):
+        msg = "an x-axis uncertainty is required for every temperature group"
+        raise ValueError(msg)
+    temp_coordinate, mean_inv = _vanthoff_coordinates(groups)
+    prepared: dict[
+        str, tuple[ArrayF, dict[str, tuple[ArrayF, ArrayF]], SpectralFit]
+    ] = {}
+    for key, (_temp, x, spectra, _kind, initial) in groups.items():
+        xa, clean = _clean_spectra(x, spectra, x_sigma=x_sigmas[key])
+        prepared[key] = (xa, clean, initial)
+    start_temps = sorted(temp_coordinate, key=float)
+    a_start, b_start = _vanthoff_start(groups, temp_coordinate, is_ph=is_ph)
+    a_bounds = (3.0, 13.0) if is_ph else (-4.0, 8.0)
+    with pm.Model():
+        a = pm.Uniform("A", lower=a_bounds[0], upper=a_bounds[1], initval=a_start)
+        b = pm.Normal("B", mu=b_start, sigma=20.0, initval=b_start)
+        for temp in start_temps:
+            k_parameter = a + b * temp_coordinate[temp]
+            k = (
+                k_parameter if is_ph else pt.power(10.0, k_parameter)  # type: ignore[no-untyped-call]
+            )
+            pm.Deterministic(f"K_{temp}", k)
+        # One protein factor per well, shared by every temperature: the wells
+        # of a sample are the same aliquots measured at each temperature, so a
+        # fresh draw per temperature would let a loading difference pose as a
+        # van't Hoff slope. `shared_index` maps every group onto the common well
+        # axis *by label* where the labels are known, because the wells need
+        # not be listed in the same order at each temperature.
+        if well_keys is None:
+            n_wells = max(prepared[key][0].size for key in groups)
+            shared_index = {key: np.arange(prepared[key][0].size) for key in groups}
+        else:
+            canonical = list(well_keys[next(iter(groups))])
+            if len(set(canonical)) != len(canonical):
+                msg = f"a well label repeats within one temperature group: {canonical}"
+                raise ValueError(msg)
+            position = {well: i for i, well in enumerate(canonical)}
+            n_wells = len(canonical)
+            shared_index = {}
+            for key in groups:
+                labels = list(well_keys[key])
+                if len(labels) != prepared[key][0].size:
+                    msg = (
+                        f"group {key!r} carries {prepared[key][0].size} wells but "
+                        f"{len(labels)} well labels"
+                    )
+                    raise ValueError(msg)
+                try:
+                    shared_index[key] = np.array(
+                        [position[well] for well in labels], dtype=int
+                    )
+                except KeyError as missing:
+                    msg = (
+                        f"group {key!r} lists well {missing.args[0]!r}, which the "
+                        "other temperatures of this sample do not: the shared "
+                        "protein factor needs the same aliquots at every "
+                        "temperature"
+                    )
+                    raise ValueError(msg) from missing
+        amp_raw_shared = pm.LogNormal(
+            "amplitude_raw", mu=0.0, sigma=0.25, shape=n_wells
+        )
+        amplitude_shared = pm.Deterministic(
+            "amplitude",
+            amp_raw_shared / pt.mean(amp_raw_shared),  # type: ignore[no-untyped-call]
+        )
+        for key, (temp, _x, _spectra, _kind, _fit) in groups.items():
+            xa, clean, initial = prepared[key]
+            sigma_x = x_sigmas[key]
+            x_true = create_x_true_pooled(
+                xa,
+                pool=x_pool,
+                x_sigma=sigma_x,
+                groups=None if x_groups is None else x_groups.get(key),
+                name=f"x_true_{key}",
+            )
+            kp = a + b * temp_coordinate[temp]
+            kt = kp if is_ph else pt.power(10.0, kp)  # type: ignore[no-untyped-call]
+            fraction = (
+                pm.math.sigmoid(np.log(10.0) * (kt - x_true))
+                if is_ph
+                else pt.maximum(x_true, 1e-8) / (pt.maximum(x_true, 1e-8) + kt)
+            )
+            f = fraction[:, None]
+            # this temperature's view of the shared well axis, named per group
+            # so the trace keeps the per-temperature columns the figures read
+            amplitude = pm.Deterministic(
+                f"amplitude_{key}",
+                amplitude_shared[shared_index[key]],
+            )
+            for label, (_lam, values) in clean.items():
+                safe = f"{key}_{label}".replace(" ", "_").replace("-", "_")
+                y = np.asarray(values, dtype=np.float64)
+                scale = max(initial.rms.get(label, 0.0), 1e-6) * 5.0
+                # One value per wavelength gives ~900 nearly redundant
+                # parameters across two temperatures, which is the regime the
+                # single-temperature fitter already escaped with a spline basis:
+                # there the free-parameter posterior never moved (bulk ESS of K
+                # below 15) while 24 coefficients reached the hundreds. The same
+                # basis, and the same rule for when it is usable, apply here.
+                n_lam = y.shape[0]
+                n_coef = int(species_basis) if species_basis is not None else 0
+                if _MIN_BASIS <= n_coef < n_lam:
+                    # Non-negative species: the un-orthonormalised B-spline has
+                    # the partition of unity, so a non-negative coefficient
+                    # vector gives a non-negative spectrum exactly. A Gaussian
+                    # coefficient prior with a derived lower bound is the
+                    # cheapest way to enforce that inside NUTS; it is a
+                    # truncated prior, not a censored draw, so the posterior is
+                    # the constrained one rather than a projection of the
+                    # unconstrained fit.
+                    basis = (
+                        _species_basis_raw(n_lam, n_coef)
+                        if species_min is not None
+                        else _species_basis(n_lam, n_coef)
+                    )
+                    states = []
+                    for state, prefix in ((0, "E0"), (1, "E1")):
+                        # `basis.T @ spectrum` is the coefficient vector only
+                        # for an orthonormal basis. On the raw B-spline the
+                        # coefficients are weights, not values, and projecting
+                        # that way reconstructed the species 650x worse (rms
+                        # 0.45 against 0.0007) while overshooting its amplitude
+                        # 8x - the fit then collapsed to K 3.2 against 8.2. The
+                        # least-squares solve is the correct centre for either
+                        # basis.
+                        centre = np.asarray(
+                            np.linalg.lstsq(
+                                basis, initial.species[label][state], rcond=None
+                            )[0]
+                        )
+                        if species_min is not None:
+                            # The bound belongs on the *spectrum*, not on the
+                            # coefficients: a coefficient is a spline weight, not
+                            # a value at a wavelength, and on this plate the
+                            # optimal weights reach 2.15 for a spectrum peaking
+                            # at 0.5. Clipping the weights at species_min instead
+                            # drove every spectrum to a flat positive offset and
+                            # K collapsed to 3.25 against 8.2. With the partition
+                            # of unity, `c >= 0` already guarantees `B c >= 0`,
+                            # so a zero floor needs no bound on the weights at
+                            # all; a positive floor does, scaled back through the
+                            # basis' own column norms.
+                            lower = (
+                                0.0
+                                if species_min <= 0
+                                else float(
+                                    species_min
+                                    / max(float(np.max(basis.sum(axis=0))), 1e-12)
+                                )
+                            )
+                            coef = pm.Truncated(
+                                f"c{state}_{safe}",
+                                pm.Normal.dist(mu=centre, sigma=scale),
+                                lower=lower,
+                                shape=basis.shape[1],
+                            )
+                        else:
+                            coef = pm.Normal(
+                                f"c{state}_{safe}",
+                                mu=centre,
+                                sigma=scale,
+                                shape=basis.shape[1],
+                            )
+                        states.append(
+                            pm.Deterministic(
+                                f"{prefix}_{safe}",
+                                pt.dot(  # type: ignore[no-untyped-call]
+                                    pt.as_tensor(basis), coef
+                                ),
+                            )
+                        )
+                    state0, state1 = states
+                else:
+                    state0 = pm.Normal(
+                        f"E0_{safe}",
+                        mu=initial.species[label][0],
+                        sigma=scale,
+                        shape=n_lam,
+                    )
+                    state1 = pm.Normal(
+                        f"E1_{safe}",
+                        mu=initial.species[label][1],
+                        sigma=scale,
+                        shape=n_lam,
+                    )
+                noise = pm.HalfNormal(f"sigma_{safe}", sigma=scale)
+                mu = amplitude[:, None] * (
+                    (1.0 - f) * state0[None, :] + f * state1[None, :]
+                )
+                pm.Normal(
+                    f"obs_{safe}",
+                    mu=mu,
+                    sigma=noise,
+                    observed=y.T,
+                )
+        dh_sign = 1.0 if is_ph else -1.0
+        pm.Deterministic("dH_J_mol", dh_sign * np.log(10.0) * R * b * 1000.0)
+        pm.Deterministic(
+            "dS_J_molK",
+            -dh_sign * np.log(10.0) * R * (a - b * mean_inv),
+        )
+        return pm.sample(
+            draws=draws,
+            tune=max(draws // 2, 100),
+            chains=chains,
+            cores=cores,
+            random_seed=seed,
+            target_accept=target_accept,
+            # no ``init=``: it exists to steer PyMC's own initialisation, and
+            # NUTS_SAMPLER ignores it (PyMC warns, nutpie uses its own). Passing
+            # it would suggest a control the backend does not honour.
+            nuts_sampler=NUTS_SAMPLER,
+            progressbar=False,
+            return_inferencedata=True,
+        )
 
 
 def _fractions(x: ArrayF, theta: ArrayF, model: _Model, *, is_ph: bool) -> ArrayF:
@@ -266,10 +847,17 @@ def _project(
 
 
 def _k_bounds(x: ArrayF, *, is_ph: bool) -> tuple[float, float]:
+    """Fitted range for ``K``: a pH window, else the package's ``kd_bounds``.
+
+    The ligand branch defers to :func:`~clophfit.fitting.models.kd_bounds` so
+    this fitter and the LM, ODR and PyMC backends share one ``Kd`` support
+    (``KD_MIN`` to ``KD_MAX_FACTOR * x_max``). A locally invented range would
+    make the whole-spectrum posteriors incomparable with those fits on the
+    same plate, since the Uniform bound *is* part of the prior.
+    """
     if is_ph:
         return float(x.min() - 1.0), float(x.max() + 1.0)
-    positive = x[x > 0]
-    return float(positive.min() / 10), float(x.max() * 10)
+    return kd_bounds(float(x.max()))
 
 
 def _solve(
@@ -1080,6 +1668,7 @@ def fit_spectra_global_bayes(  # ruff: ignore[too-many-arguments]
     x_sigma: float,
     is_ph: bool = True,
     acid_state: bool = False,
+    x_sigma_wells: ArrayF | None = None,
     species_basis: int | None = 24,
     species_min: float | None = None,
     x_pool: XPool = "free",
@@ -1140,6 +1729,11 @@ def fit_spectra_global_bayes(  # ruff: ignore[too-many-arguments]
     acid_state : bool
         Add the third (acid) state, as in the least-squares twin. pH
         titrations only; a ligand titration raises ``ValueError``.
+    x_sigma_wells : ArrayF | None
+        Per-well prior SD overriding ``x_sigma``, used when the wells' axis
+        error is not constant - a serial dilution errors proportionally, so its
+        ladder has a 200-fold spread and one scalar is wrong at both ends.
+        ``None`` keeps the scalar (the pH case). Only the ``free`` axis uses it.
     species_basis : int | None
         Coefficients of the clamped cubic B-spline basis the species spectra
         are sampled in, or ``None`` for one free value per wavelength (the
@@ -1269,7 +1863,13 @@ def fit_spectra_global_bayes(  # ruff: ignore[too-many-arguments]
             if acid_state
             else None
         )
-        x_true = create_x_true_pooled(xa, pool=x_pool, x_sigma=x_sigma, groups=x_groups)
+        x_true = create_x_true_pooled(
+            xa,
+            pool=x_pool,
+            x_sigma=x_sigma,
+            groups=x_groups,
+            x_sigma_wells=x_sigma_wells,
+        )
         fraction = _fractions_rows(
             k, delta, None, x_true, is_ph=is_ph, acid_state=acid_state
         )
@@ -1329,6 +1929,7 @@ def fit_spectra_global_bayes(  # ruff: ignore[too-many-arguments]
             target_accept=target_accept,
             random_seed=seed,
             initvals=theta_start,
+            nuts_sampler=NUTS_SAMPLER,
             return_inferencedata=True,
             progressbar=False,
         )
@@ -1441,7 +2042,9 @@ def _species_basis(n_lam: int, n_coef: int) -> np.ndarray:
 
     Columns are orthonormalized so a Normal prior of width ``w`` on the
     coefficients induces the same ``w`` per wavelength that the per-wavelength
-    parameterization used.
+    parameterization used. That orthonormalisation costs the partition of unity,
+    so a non-negative coefficient vector no longer implies a non-negative
+    spectrum - see :func:`_species_basis_raw` when that property is wanted.
     """
     degree = 3
     grid = np.linspace(0.0, 1.0, n_lam)
@@ -1451,6 +2054,43 @@ def _species_basis(n_lam: int, n_coef: int) -> np.ndarray:
     design = BSpline.design_matrix(grid, knots, degree).toarray()
     basis, _ = np.linalg.qr(design)
     return np.asarray(basis, dtype=np.float64)
+
+
+def _species_basis_raw(n_lam: int, n_coef: int) -> np.ndarray:
+    """Build the clamped cubic B-spline design matrix, un-orthonormalised.
+
+    Unlike :func:`_species_basis` this keeps the partition of unity: the columns
+    are the B-spline basis functions, each non-negative and summing to one at
+    every wavelength. That property is what makes a non-negativity constraint
+    expressible at all - a non-negative coefficient vector then gives a
+    non-negative spectrum exactly, with no projection afterwards - so it is the
+    basis to use when the species must be bounded below.
+
+    The cost is that the prior width is no longer uniform per wavelength: a
+    coefficient controls the spectrum near its own knot, and the ends are
+    controlled by one coefficient each while an interior stretch is shared by
+    four. A Normal prior on the coefficients is therefore a smoothness prior of
+    a different shape than the orthonormal basis gives, which is why the default
+    stays orthonormal and this one is opt-in.
+
+    Parameters
+    ----------
+    n_lam : int
+        Number of wavelengths.
+    n_coef : int
+        Number of basis functions.
+
+    Returns
+    -------
+    np.ndarray
+        ``(n_lam, n_coef)`` design matrix, non-negative with rows summing to 1.
+    """
+    degree = 3
+    grid = np.linspace(0.0, 1.0, n_lam)
+    n_inner = max(n_coef - degree - 1, 1)
+    inner = np.linspace(0.0, 1.0, n_inner + 2)[1:-1]
+    knots = np.concatenate([np.zeros(degree + 1), inner, np.ones(degree + 1)])
+    return np.asarray(BSpline.design_matrix(grid, knots, degree).toarray(), np.float64)
 
 
 def _as_tensor(value: object) -> pm.math.TensorVariable:
@@ -1481,6 +2121,133 @@ def _second_difference(n: int) -> np.ndarray:
     for i in range(n - 2):
         d2[i, i : i + 3] = (1.0, -2.0, 1.0)
     return d2
+
+
+def posterior_residual_diagnostics(
+    trace: object,
+    spectra: Mapping[str, tuple[ArrayF, ArrayF]],
+    *,
+    is_ph: bool = True,
+) -> dict[str, dict[str, float]]:
+    """Rank and scale of a whole-spectrum Bayes fit's residual, post hoc.
+
+    ``sv_ratio`` is the ratio of the first two singular values of the
+    standardized residual matrix (wells x wavelengths). It is a *structure*
+    diagnostic, not a fit statistic: O(1) means the leftover is noise, much
+    larger means one coherent direction survives - a third species, a wavelength
+    drift, a well-correlated artefact - so it says where the two-state model is
+    inadequate, never how well it fits. ``rms_std`` is the scale half (RMS of the
+    same matrix; 1 means the residual matches the model's own noise).
+
+    Works on both whole-spectrum parameterizations: the free-species fit stores
+    spline coefficients (``c0_``/``c1_``), the marginalized one attaches the
+    species draws (``E0_``/``E1_``). The mean is rebuilt at the posterior median
+    of each parameter, so this runs on a saved trace without refitting.
+
+    Parameters
+    ----------
+    trace : object
+        Posterior of :func:`fit_spectra_global_bayes` or its marginalized twin.
+    spectra : Mapping[str, tuple[ArrayF, ArrayF]]
+        The scans the fit consumed, ``(wavelengths, Y[n_lambda, n_wells])``.
+    is_ph : bool
+        pH titration (else ligand binding).
+
+    Returns
+    -------
+    dict[str, dict[str, float]]
+        Per scan: ``sv_ratio``, ``rms_std`` and ``n_lam``.
+
+    Raises
+    ------
+    ValueError
+        When the trace carries neither the coefficients nor the species draws,
+        or the fit used the acid state, whose three-state fractions this helper
+        does not reimplement.
+    """
+    post = trace.posterior  # type: ignore[attr-defined]
+    if "delta" in post:
+        msg = (
+            "the acid state's three-state fractions are not reimplemented here; "
+            "read sv_ratio from the least-squares fit of the same plate instead"
+        )
+        raise ValueError(msg)
+
+    def med(name: str) -> np.ndarray:
+        vals = np.asarray(post[name].values)
+        return np.median(vals.reshape(-1, *vals.shape[2:]), axis=0)
+
+    k = float(np.mean(np.atleast_1d(med("K"))))
+    n_wells = int(np.asarray(next(iter(spectra.values()))[1]).shape[1])
+    # the pooled axis stores several `x_true_*` companions (`_group_z`,
+    # `_well_sd`, `_anchor`, ...); the axis itself is the one with one value per
+    # well, so pick by name suffix and length, never by prefix alone
+    axis = None
+    for cand_name in (v for v in post.data_vars if str(v).startswith("x_true")):
+        tail = str(cand_name).removeprefix("x_true")
+        if any(key in tail for key in ("_group", "_well", "_anchor", "_sd", "_z")):
+            continue
+        cand = np.asarray(med(cand_name))
+        if cand.ndim == 1 and cand.size == n_wells:
+            axis = cand
+            break
+    if axis is None:
+        msg = f"no per-well x_true in the trace for {n_wells} wells"
+        raise ValueError(msg)
+    amp = np.atleast_1d(med("amplitude"))
+    # the basic fraction on pH (species order: deprotonated, protonated) and the
+    # free fraction on a ligand axis (species order: free, bound)
+    frac = 1.0 / (1.0 + 10.0 ** (k - axis)) if is_ph else k / (k + np.abs(axis))
+    rows = np.vstack([frac, 1.0 - frac]).T
+
+    out: dict[str, dict[str, float]] = {}
+    for name, (lam, y) in spectra.items():
+        n_lam = np.asarray(lam).size
+        if f"E0_{name}" in post:
+            # the marginalized fitter attaches the species draws, already at full
+            # wavelength resolution
+            species = np.vstack([med(f"E{s}_{name}") for s in range(2)])
+        elif f"c0_{name}" in post:
+            basis = _species_basis(n_lam, np.asarray(post[f"c0_{name}"]).shape[-1])
+            species = np.vstack([basis @ med(f"c{s}_{name}") for s in range(2)])
+        else:
+            msg = f"trace has no species draws for scan {name!r}"
+            raise ValueError(msg)
+        sigma = float(med(f"sigma_{name}"))
+        mu = amp[:, None] * (rows @ species)
+        resid = (np.asarray(y, dtype=float).T - mu) / sigma
+        sv = np.linalg.svd(resid, compute_uv=False)
+        # the same two tests the least-squares path gets, on the same ordering:
+        # along wavelength within each well, wells concatenated (Fortran order)
+        from scipy.stats import kstest  # ruff: ignore[import-outside-top-level]
+
+        from clophfit.fitting.residual_tests import (  # ruff: ignore[import-outside-top-level]
+            ljung_box,
+            reduced_chi2,
+        )
+
+        flat = resid.ravel(order="F")
+        # species coefficients (two states) + one amplitude per well + sigma
+        n_species = (
+            np.asarray(post[f"c0_{name}"]).shape[-1] if f"c0_{name}" in post else n_lam
+        )
+        n_params = 2 * n_species + int(amp.size) + 1
+        chi = reduced_chi2(flat, n_params)
+        lb = ljung_box(flat, max_lag=10)
+        ks = kstest(flat, "norm")
+        out[name] = {
+            "sv_ratio": float(sv[0] / sv[1])
+            if sv.size > 1 and sv[1] > 0
+            else float("nan"),
+            "rms_std": float(np.sqrt(np.mean(resid**2))),
+            "n_lam": int(n_lam),
+            "chi2_per_dof": chi["chi2_per_dof"],
+            "chi2_p": chi["p"],
+            "lb_p_wavelength": lb["p"],
+            "lb_max_abs_rho": lb["max_abs_rho"],
+            "ks_p": float(ks.pvalue),
+        }
+    return out
 
 
 def _fractions_rows(  # ruff: ignore[too-many-arguments]
@@ -1535,6 +2302,7 @@ def _conditional_species_draws(  # ruff: ignore[too-many-arguments, too-many-sta
     fit_hill: bool,
     acid_state: bool,
     seed: int,
+    scale: float = 1.0,
 ) -> None:
     """Reconstruct conditional species-spectrum draws and attach them in place.
 
@@ -1545,6 +2313,13 @@ def _conditional_species_draws(  # ruff: ignore[too-many-arguments, too-many-sta
     per-well ``smooth`` residuals integrated out of ``(E, b)``'s likelihood
     block. The species spectra stay available to the plots and downstream
     checks exactly as in the free-parameter version.
+
+    ``clean``, ``means`` and the trace's noise scales must all be in the same
+    units. The fitter normalises the spectra by ``top`` before sampling, so it
+    passes the normalised data here and converts the result back with
+    ``scale``: mixing a normalised ``means`` with raw ``y`` made the prior term
+    (order 1e-2) vanish against the data term, and the reconstructed species
+    came back order 1e6, with the free state negative.
     """
     post = idata.posterior
     chains, ndraws = post.dims["chain"], post.dims["draw"]
@@ -1562,7 +2337,10 @@ def _conditional_species_draws(  # ruff: ignore[too-many-arguments, too-many-sta
     total = x_draws.shape[0]
     model = _Model(acid_state=acid_state, fit_hill=fit_hill, well_scale=False)
     rng = np.random.default_rng(seed + 1)
-    for name, (_lam, y) in clean.items():
+    for name, (_lam, y_raw) in clean.items():
+        # solve in the sampler's normalised units; ``means`` and the noise
+        # scales are normalised too, so ``y`` has to be
+        y = y_raw / scale
         n_lam = y.shape[0]
         curv = _second_difference(n_lam).T @ _second_difference(n_lam)
         bmat = _smooth_corr(n_lam)
@@ -1609,14 +2387,21 @@ def _conditional_species_draws(  # ruff: ignore[too-many-arguments, too-many-sta
                 rhs[s * n_lam : (s + 1) * n_lam] = (
                     prec_e @ means[name][s] + auy @ c[:, s]
                 )
-            rhs[states * n_lam :] = (uinv @ y).sum(axis=0) / sig[i] ** 2
+            # the offset rows carry 1' U^-1 y_w, the same U^-1 the precision
+            # block above uses: beta = Prec^-1 rhs, so the data term contributes
+            # 1'U^-1 y_w to the offset row and 1'U^-1 1 to its diagonal. A
+            # further 1/sigma^2 makes the mean a multiple of the well sums (
+            # verified against the exact conditional: b came out ~10^4x too
+            # large), which corrupts E0_/E1_/E2_ while leaving K and x_true
+            # untouched - it is a post-hoc draw, invisible to every diagnostic.
+            rhs[states * n_lam :] = (uinv @ y).sum(axis=0)
             chol = np.linalg.cholesky(prec)
             step = np.linalg.solve(chol, rhs) + rng.standard_normal(chol.shape[0])
             draw = np.linalg.solve(chol.T, step)
             out[i] = draw[: states * n_lam].reshape(states, n_lam)
         for s in range(states):
             post[f"E{s}_{name}"] = xr.DataArray(
-                out.reshape(chains, ndraws, states, n_lam)[:, :, s, :],
+                out.reshape(chains, ndraws, states, n_lam)[:, :, s, :] * scale,
                 dims=("chain", "draw", f"lambda_{name}"),
             )
 
@@ -1705,6 +2490,7 @@ def fit_spectra_global_bayes_marginal(  # ruff: ignore[too-many-arguments]
     is_ph: bool = True,
     fit_hill: bool = False,
     acid_state: bool = False,
+    x_sigma_wells: ArrayF | None = None,
     species_min: float | None = None,
     x_pool: XPool = "free",
     x_groups: Sequence[int] | None = None,
@@ -1846,7 +2632,13 @@ def fit_spectra_global_bayes_marginal(  # ruff: ignore[too-many-arguments]
             else None
         )
         hill = pm.Uniform("hill", lower=0.2, upper=5.0) if fit_hill else None
-        x_true = create_x_true_pooled(xa, pool=x_pool, x_sigma=x_sigma, groups=x_groups)
+        x_true = create_x_true_pooled(
+            xa,
+            pool=x_pool,
+            x_sigma=x_sigma,
+            groups=x_groups,
+            x_sigma_wells=x_sigma_wells,
+        )
         amp_raw = pm.LogNormal("amplitude_raw", mu=0.0, sigma=0.25, shape=xa.size)
         amplitude = pm.Deterministic(
             "amplitude",
@@ -1903,6 +2695,7 @@ def fit_spectra_global_bayes_marginal(  # ruff: ignore[too-many-arguments]
             target_accept=target_accept,
             random_seed=seed,
             initvals=theta_start,
+            nuts_sampler=NUTS_SAMPLER,
             return_inferencedata=True,
             progressbar=False,
         )
@@ -1914,6 +2707,7 @@ def fit_spectra_global_bayes_marginal(  # ruff: ignore[too-many-arguments]
         fit_hill=fit_hill,
         acid_state=acid_state,
         seed=seed,
+        scale=top,
     )
     if species_min is not None:
         _censor_species_draws(idata, floor=species_min)

@@ -31,6 +31,18 @@ _MIN_PIPETTING_STEP_FRAC = 0.25
 # nonzero so multi-well fits give each well its own x0, tightly anchored on the
 # shared plate x_start prior. Set to 0 for a single shared x_start.
 _DEFAULT_X_START_BETWEEN_SIGMA = 0.05
+# Default per-well deviation from a group's shared truth (`omega` in the
+# ``partial`` axis). It is a *different* quantity from ``x_sigma``, which is the
+# spread of the group's own truth (`tau`): x_sigma is measured from the recorded
+# axis (see `estimate_x_error_sigma`), while omega is the pipetting and electrode
+# repeatability of one well. Reusing x_sigma for both let a well wander by
+# tau + omega, and on a plate whose replicate columns really do differ (E08:
+# 0.06-0.45 pH within a column) a measured x_sigma of 0.16 licensed an inferred
+# omega of 0.45 - so `partial` degenerated to `free` and K's interval described
+# per-well scatter rather than replicate sharing. 0.074 pH is the campaign's
+# measured replicate repeatability, already the anchor for the sK limits in
+# `fitting.diagnostics` and `prtecan.titration`.
+_DEFAULT_WELL_DEVIATION_SIGMA = 0.074
 
 
 def _pipetting_step_sigmas(x_errc_scaled: ArrayF) -> tuple[float, ArrayF]:
@@ -184,7 +196,7 @@ def _build_multi_x_start(
     )
 
 
-XPool = Literal["free", "shared", "partial"]
+XPool = Literal["free", "shared", "partial", "partial-anchored"]
 
 
 def well_groups(wells: Sequence[str]) -> np.ndarray:
@@ -290,13 +302,15 @@ def column_axis_tie(
     return pair, offsets
 
 
-def create_x_true_pooled(
+def create_x_true_pooled(  # ruff: ignore[too-many-arguments] - the axis model is its keyword set
     xc: ArrayF,
     *,
     pool: XPool = "free",
     x_sigma: float | None = None,
     groups: Sequence[int] | None = None,
     name: str = "x_true",
+    x_sigma_wells: ArrayF | None = None,
+    well_deviation_sigma: float | None = None,
 ) -> ArrayF | pm.Deterministic:
     """Latent titrant axis, with the wells of one replicate sharing their truth.
 
@@ -333,7 +347,12 @@ def create_x_true_pooled(
     xc : ArrayF
         Recorded titrant value per well.
     pool : XPool
-        ``free``, ``shared`` or ``partial`` as above.
+        ``free``, ``shared``, ``partial`` or ``partial-anchored`` as above.
+        ``partial-anchored`` is ``partial`` with the well's deviation pulled
+        toward its own recorded value by a learned weight ``lambda``: ``lambda``
+        = 0 reproduces ``partial`` and ``lambda`` = 1 places every well on its
+        own listed value, so the posterior of ``lambda`` reports how much
+        well-specific adjustment the data support.
     x_sigma : float | None
         Measurement-error scale of the recorded axis, in its own units. It is the
         centre of the half-normal priors on ``tau`` and ``omega``; ``None`` fixes
@@ -343,6 +362,18 @@ def create_x_true_pooled(
         and ``partial``.
     name : str
         Name of the returned deterministic variable.
+    x_sigma_wells : ArrayF | None
+        Per-well SD overriding ``x_sigma`` for the ``free`` axis, for an error
+        that is not constant across the wells - a serial dilution errors with
+        the dispensed volume, so its ladder spans a 200-fold range of SDs.
+        ``None`` keeps the scalar ``x_sigma``.
+    well_deviation_sigma : float | None
+        Prior scale of ``omega``, how far one well may sit from its group's
+        shared truth, for the ``partial`` axis. Separate from ``x_sigma``
+        because the two are different errors: ``x_sigma`` is the spread of the
+        group's truth (measured from the recorded axis), ``omega`` is one well's
+        repeatability. ``None`` uses
+        :data:`_DEFAULT_WELL_DEVIATION_SIGMA`, the campaign's measured 0.074 pH.
 
     Returns
     -------
@@ -359,6 +390,24 @@ def create_x_true_pooled(
     if pool == "free" or x_sigma is None or not np.isfinite(x_sigma):
         if x_sigma is None or not np.isfinite(x_sigma):
             return pm.Deterministic(name, as_tensor_variable(xa))
+        if x_sigma_wells is not None:
+            # per-well measurement error, e.g. proportional to the volume
+            # dispensed on a serial dilution: the wells of one ligand ladder do
+            # not share an error scale, so a single scalar over-weights the
+            # dilute end and under-weights the concentrated one
+            sd = np.asarray(x_sigma_wells, dtype=np.float64)
+            if sd.shape != xa.shape:
+                msg = f"x_sigma_wells has shape {sd.shape}, expected {xa.shape}"
+                raise ValueError(msg)
+            if not np.all(np.isfinite(sd)) or np.any(sd < 0):
+                msg = "x_sigma_wells must be finite and non-negative"
+                raise ValueError(msg)
+            return pm.Normal(
+                name,
+                mu=as_tensor_variable(xa),
+                sigma=as_tensor_variable(np.maximum(sd, 1e-12)),
+                shape=xa.size,
+            )
         return pm.Normal(
             name, mu=as_tensor_variable(xa), sigma=float(x_sigma), shape=xa.size
         )
@@ -372,6 +421,14 @@ def create_x_true_pooled(
     n_groups = int(idx.max()) + 1 if idx.size else 0
     group_mean = np.array([float(np.mean(xa[idx == g])) for g in range(n_groups)])
     scale = float(x_sigma)
+    # `tau` keeps the caller's scale: it is the spread of a group's truth around
+    # the recorded axis, which is what x_sigma measures. `omega` is the well's
+    # own repeatability and gets its own, much smaller, prior.
+    well_scale = (
+        float(well_deviation_sigma)
+        if well_deviation_sigma is not None
+        else _DEFAULT_WELL_DEVIATION_SIGMA
+    )
     # non-centred: the group value is mean + tau * z with z ~ N(0, 1). Written
     # centred instead, tau and the group values form a funnel - measured at 4
     # chains x 2000 draws it produced 33-98 divergences and r-hat up to 1.53,
@@ -383,8 +440,20 @@ def create_x_true_pooled(
     shared = group_mu + tau * z_group
     if pool == "shared":
         return pm.Deterministic(name, shared[idx])
-    omega = pm.HalfNormal(f"{name}_well_sd", sigma=scale)
+    omega = pm.HalfNormal(f"{name}_well_sd", sigma=well_scale)
     z_well = pm.Normal(f"{name}_well_z", mu=0.0, sigma=1.0, shape=xa.size)
+    if pool == "partial-anchored":
+        # The well is pulled from its group's truth toward the value the note
+        # lists for that well, by a weight the data infer. `partial` alone puts
+        # the deviation in an arbitrary direction: the well's own recorded value
+        # never enters, only its group's mean, so a well whose reading is off by
+        # delta is placed exactly like its siblings. Here lambda = 1 puts the
+        # well on its own listed value and lambda = 0 reproduces `partial`, so
+        # the posterior of lambda says how much well-specific adjustment the
+        # data want.
+        anchor = pm.Uniform(f"{name}_anchor", lower=0.0, upper=1.0)
+        centre = shared[idx] + anchor * (as_tensor_variable(xa) - shared[idx])
+        return pm.Deterministic(name, centre + omega * z_well)
     return pm.Deterministic(name, shared[idx] + omega * z_well)
 
 

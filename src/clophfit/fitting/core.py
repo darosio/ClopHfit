@@ -574,8 +574,18 @@ def fit_binding_glob(  # ruff: ignore[too-many-arguments]
     weight = 1/y_err.  This is appropriate for heteroscedastic data where
     different observations have different uncertainties.
     """
-    params = _build_params_1site(ds, acid_scale=acid_scale)
+    # Guard the empty case *before* the starts are read off the arrays: a label
+    # with no points after the screen used to reach `da.y[0]` and surface as
+    # `IndexError: index 0 is out of bounds for axis 0 with size 0`, which the
+    # callers' `except InsufficientDataError` could not catch. A band whose
+    # every point was dropped is a fit with nothing to fit, not a crash.
     total_len = sum(len(da.y) for da in ds.values())
+    if total_len == 0:
+        msg = (
+            "Not enough data points for the number of parameters: every label is empty."
+        )
+        raise InsufficientDataError(msg)
+    params = _build_params_1site(ds, acid_scale=acid_scale)
     if len(params) > total_len:
         msg = "Not enough data points for the number of parameters."
         raise InsufficientDataError(msg)

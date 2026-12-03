@@ -969,3 +969,121 @@ def residual_tests(
             row |= _press_summary(press.loc[g.index])
         rows[str(lbl)] = row
     return pd.DataFrame.from_dict(rows, orient="index").rename_axis("label")
+
+
+def reduced_chi2(z: np.ndarray, n_params: int) -> dict[str, float]:
+    """Two-sided p-value for the residual scale: does chi2/nu equal 1.
+
+    The tests above ask about *structure*; this one asks about *scale*, which is
+    the assumption they all rest on. ``z`` are standardised residuals, so
+    ``sum(z**2)`` is chi-square with ``n - n_params`` degrees of freedom if the
+    weights are right. Two-sided because both directions matter: too large means
+    the noise is underestimated (intervals too narrow), too small means the fit
+    has absorbed noise (or the weights are pessimistic).
+
+    Unlike the structure tests, this one is exact for a Gaussian likelihood - no
+    Monte Carlo and no shrinkage correction are needed, because the residual sum
+    of squares of a least-squares fit *is* chi-square with n - p degrees of
+    freedom by construction.
+
+    Parameters
+    ----------
+    z : np.ndarray
+        Standardised residuals, pooled over whatever the fit called one
+        observation.
+    n_params : int
+        Parameters the fit spent, so ``dof = z.size - n_params``.
+
+    Returns
+    -------
+    dict[str, float]
+        ``chi2``, ``dof``, ``chi2_per_dof``, ``p`` (two-sided).
+
+    Raises
+    ------
+    ValueError
+        When ``dof`` is not positive.
+    """
+    from scipy.stats import chi2 as _chi2  # ruff: ignore[import-outside-top-level]
+
+    zz = np.asarray(z, dtype=float).ravel()
+    dof = int(zz.size - n_params)
+    if dof <= 0:
+        msg = f"reduced chi2 needs more residuals than parameters, got {zz.size} and {n_params}"
+        raise ValueError(msg)
+    stat = float(np.sum(zz**2))
+    lower = float(_chi2.cdf(stat, dof))
+    return {
+        "chi2": stat,
+        "dof": float(dof),
+        "chi2_per_dof": stat / dof,
+        "p": float(min(1.0, 2.0 * min(lower, 1.0 - lower))),
+    }
+
+
+def ljung_box(z: np.ndarray, *, max_lag: int = 10) -> dict[str, float]:
+    """Ljung-Box: is the residual autocorrelated up to ``max_lag``.
+
+    ``LB = N(N+2) sum_k rho_k^2/(N-k)`` is chi-square with ``max_lag`` degrees of
+    freedom under white noise. It is the test Durbin-Watson approximates: where
+    DW only sees lag 1 and has to be told the sign, LB scans a range of lags and
+    has a p-value, which is what a correlation *along a spectrum* needs - the
+    residual of a whole-spectrum fit is correlated over several wavelengths, not
+    just the adjacent one.
+
+    **Order matters and must be stated by the caller.** The residual of a
+    titration is wells x wavelengths; flattened by wavelength within each well it
+    tests spectral correlation, flattened along the titration it tests drift. The
+    two answer different questions and neither is "the" residual.
+
+    **The null is optimistic for a fitted residual.** Spending parameters on the
+    data induces a small negative autocorrelation (of order 1/N), so p is a lower
+    bound on the truth; compare models rather than reading one p in isolation,
+    as with the other tests in this module. The effect size - the largest
+    ``rho_k`` - is what compares fits.
+
+    Parameters
+    ----------
+    z : np.ndarray
+        Standardised residuals in the caller's order.
+    max_lag : int
+        Highest lag tested.
+
+    Returns
+    -------
+    dict[str, float]
+        ``lb``, ``dof``, ``p``, ``max_abs_rho`` and the lag of it.
+
+    Raises
+    ------
+    ValueError
+        When there are too few residuals for the lag.
+    """
+    from scipy.stats import chi2 as _chi2  # ruff: ignore[import-outside-top-level]
+
+    zz = np.asarray(z, dtype=float).ravel()
+    n = zz.size
+    if n <= max_lag + 2:
+        msg = f"ljung_box needs more than {max_lag + 2} residuals, got {n}"
+        raise ValueError(msg)
+    dz = zz - zz.mean()
+    denom = float(np.dot(dz, dz))
+    if denom <= 0:
+        return {
+            "lb": 0.0,
+            "dof": float(max_lag),
+            "p": 1.0,
+            "max_abs_rho": 0.0,
+            "argmax_lag": 0.0,
+        }
+    rho = np.array([
+        float(np.dot(dz[:-k], dz[k:]) / denom) for k in range(1, max_lag + 1)
+    ])
+    lb = float(n * (n + 2) * np.sum(rho**2 / (n - np.arange(1, max_lag + 1))))
+    return {
+        "lb": lb,
+        "dof": float(max_lag),
+        "p": float(1.0 - _chi2.cdf(lb, max_lag)),
+        "max_abs_rho": float(np.max(np.abs(rho))),
+        "argmax_lag": float(np.argmax(np.abs(rho)) + 1),
+    }
