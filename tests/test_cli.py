@@ -288,8 +288,17 @@ def test_prenspire_vanthoff_global(tmp_path: Path, runner: CliRunner) -> None:
     assert not list(out.glob("*_vanthoff_global_thermo.pdf"))
 
 
-def test_prenspire_vanthoff_global_bayes(tmp_path: Path, runner: CliRunner) -> None:
-    """The raw-spectrum Bayesian van't Hoff fit samples a joint temperature model."""
+@pytest.mark.parametrize(
+    ("free_option", "expected_mode"),
+    [((), "joint-free-pKa"), (("--no-free-k",), "joint-vanthoff-line")],
+)
+def test_prenspire_global_bayes_routes_multiple_temperatures_jointly(
+    tmp_path: Path,
+    runner: CliRunner,
+    free_option: tuple[str, ...],
+    expected_mode: str,
+) -> None:
+    """`global-bayes` routes a multi-temperature sample to its selected joint model."""
     data = tpath / "EnSpire"
     out = tmp_path / "E"
     out.mkdir()
@@ -302,7 +311,7 @@ def test_prenspire_vanthoff_global_bayes(tmp_path: Path, runner: CliRunner) -> N
             str(data / "G10.csv"),
             str(data / "NTT-G10_note.csv"),
             "--method",
-            "vanthoff-global-bayes",
+            "global-bayes",
             "--x-sigma",
             "auto",
             "--draws",
@@ -313,21 +322,150 @@ def test_prenspire_vanthoff_global_bayes(tmp_path: Path, runner: CliRunner) -> N
             "1",
             "--seed",
             "5",
+            *free_option,
         ],
     )
     assert result.exit_code == 0, result.output
-    table = pd.read_csv(out / "NTT-G10_K_vanthoff_global_bayes.csv")
+    table = pd.read_csv(out / "NTT-G10_K_global_bayes.csv")
     assert set(table.temp.astype(float)) == {20.0, 37.0}
     assert table.K.between(7.0, 9.5).all()
     assert (table.hdi03 < table.K).all()
     assert (table.hdi97 > table.K).all()
     assert table.dH_J_mol.notna().all()
     assert table.dH_kJ_mol.notna().all()
-    assert list(out.glob("*_vanthoff_global_bayes.nc"))
-    panels = list(out.glob("*_vanthoff_global_bayes_panels.pdf"))
+    assert table.free_k.eq(expected_mode == "joint-free-pKa").all()
+    assert table.screen_pass.isin([True, False]).all()
+    assert table.screen_message.notna().all()
+    assert set(table.fit_mode) == {expected_mode}
+    joint_out = out / "global_bayes_multiple_temperatures"
+    assert list(joint_out.glob("*_global_bayes_joint.nc"))
+    panels = list(joint_out.glob("*_global_bayes_joint_panels.pdf"))
     assert len(panels) == 1
     assert panels[0].stat().st_size > 1000
-    assert not list(out.glob("*_vanthoff_global_bayes_thermo.pdf"))
+    assert not list(joint_out.glob("*_global_bayes_joint_thermo.pdf"))
+
+
+def test_global_bayes_routes_samples_independently_by_temperature_count(
+    tmp_path: Path, runner: CliRunner
+) -> None:
+    """One note can route a 1-temperature and a 2-temperature sample differently."""
+    data = tpath / "EnSpire"
+    note = pd.read_csv(data / "NTT-G10_note.csv")
+    single = note[
+        (note["Name"] == "NTT-G10") & (note["Temp"].astype(str) == "20.0")
+    ].copy()
+    single["Name"] = "NTT-SINGLE"
+    note = pd.concat([note, single], ignore_index=True)
+    note_path = tmp_path / "mixed_note.csv"
+    note.to_csv(note_path, index=False)
+    out = tmp_path / "mixed"
+    result = runner.invoke(
+        ppr,
+        [
+            "--out",
+            str(out),
+            "enspire",
+            str(data / "G10.csv"),
+            str(note_path),
+            "--method",
+            "global-bayes",
+            "--x-sigma",
+            "0.1",
+            "--draws",
+            "40",
+            "--chains",
+            "1",
+            "--cores",
+            "1",
+            "--target-accept",
+            "0.99",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    table = pd.read_csv(out / "mixed_K_global_bayes.csv")
+    modes = table.groupby("sample").fit_mode.unique().to_dict()
+    assert modes["NTT-SINGLE"].tolist() == ["single-temperature"]
+    assert modes["NTT-G10"].tolist() == ["joint-free-pKa"]
+    assert len(table[table["sample"] == "NTT-SINGLE"]) == 1
+    assert len(table[table["sample"] == "NTT-G10"]) == 2
+
+
+@pytest.mark.parametrize("method", ["vanthoff-global-bayes", "vanthoff-quench-bayes"])
+def test_prenspire_joint_method_names_are_not_cli_aliases(
+    method: str, runner: CliRunner
+) -> None:
+    """Use global-bayes/quench-bayes; temperature count selects joint routing."""
+    result = runner.invoke(
+        ppr,
+        ["enspire", "unused.csv", "unused_note.csv", "--method", method],
+    )
+    assert result.exit_code != 0
+    assert "Invalid value for '--method'" in result.output
+
+
+@pytest.mark.parametrize(
+    ("free_option", "expected_mode"),
+    [((), "joint-free-Kd"), (("--no-free-kd",), "joint-vanthoff-line")],
+)
+def test_prenspire_quench_bayes_routes_multitemperature_samples_jointly(
+    tmp_path: Path,
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    free_option: tuple[str, ...],
+    expected_mode: str,
+) -> None:
+    """The public quench-bayes name routes a multi-temperature sample jointly."""
+    data = tpath / "EnSpire"
+    called: dict[str, object] = {}
+
+    def no_single_fit(*_args: object, **_kwargs: object) -> object:
+        pytest.fail("a sample with two temperatures must not run independently")
+
+    def joint_fit(*args: object, **kwargs: object) -> pd.DataFrame:
+        called.update(kwargs)
+        called["out_dir"] = args[2]
+        return pd.DataFrame([
+            {
+                "sample": "NTT-G10",
+                "temp": "20.0",
+                "Kd": 11.0,
+                "free_k": kwargs["free_k"],
+            },
+            {
+                "sample": "NTT-G10",
+                "temp": "37.0",
+                "Kd": 10.5,
+                "free_k": kwargs["free_k"],
+            },
+        ])
+
+    monkeypatch.setattr(cli_module, "run_quench_bayes", no_single_fit)
+    monkeypatch.setattr(cli_module, "run_vanthoff_quench_bayes", joint_fit)
+    out = tmp_path / "auto-quench"
+    result = runner.invoke(
+        ppr,
+        [
+            "--out",
+            str(out),
+            "enspire",
+            str(data / "G10.csv"),
+            str(data / "NTT-G10_note.csv"),
+            "--method",
+            "quench-bayes",
+            "--scan",
+            "exc",
+            "--scan",
+            "em420",
+            *free_option,
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert called["sample_filter"] == ("NTT-G10",)
+    assert called["free_k"] is (expected_mode == "joint-free-Kd")
+    assert called["output_suffix"] == "quench_bayes_joint"
+    table = pd.read_csv(out / "NTT-G10_K_quench_bayes.csv")
+    assert set(table.fit_mode) == {expected_mode}
+    assert len(table) == 2
 
 
 def test_prenspire_vanthoff_bayes(tmp_path: Path, runner: CliRunner) -> None:
@@ -1277,6 +1415,9 @@ def test_quench_bayes_writes_the_residual_figure(
         ],
     )  # fmt: skip
     assert result.exit_code == 0, result.output
-    figures = list(out.glob("*_residuals.pdf"))
-    assert figures, "the quench path accepted --residual-plots and wrote nothing"
-    assert all(f.stat().st_size > 1000 for f in figures)
+    figures = list(out.rglob("*_residuals.pdf"))
+    assert len(figures) == 1, (
+        "a shared multi-temperature residual figure should be written once"
+    )
+    assert figures[0].stat().st_size > 1000
+    assert "quench_bayes_joint_residuals" in figures[0].name

@@ -26,6 +26,7 @@ from clophfit.prenspire.figures import (
 from clophfit.prenspire.provenance import write_provenance
 from clophfit.prenspire.runs.bayes_common import (
     posterior_columns,
+    posterior_interval_pass,
     posterior_screen,
     resolve_x_sigma,
 )
@@ -140,7 +141,7 @@ def _sample_inputs(  # ruff: ignore[too-many-arguments]
             sigma = resolve_x_sigma(x_sigma, is_ph, group_note, sample, temp, messages)
             if sigma is None:
                 msg = (
-                    "--method vanthoff-global-bayes requires --x-sigma "
+                    "the multi-temperature --method global-bayes fit requires --x-sigma "
                     "(auto or a titrant-axis SD)"
                 )
                 raise EnspireRunError(msg)
@@ -546,6 +547,8 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
     x_pool: str = "free",
     x_groups: str = "column",
     free_k: bool | None = None,
+    sample_filter: Sequence[str] | None = None,
+    output_method: str = "vanthoff_global_bayes",
     provenance: Mapping[str, object] | None = None,
 ) -> EnspireRunResult[GlobalVanthoffSummary]:
     """Sample the joint raw-spectrum model and write its summary.
@@ -560,8 +563,12 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
     sample: on for three or more temperatures, where the line is a testable
     constraint, and off for a two-temperature pair, where the two
     parameterisations are the same two-parameter model and the line is the
-    more efficient way to write it.
+    more efficient way to write it. ``sample_filter`` restricts a call to named
+    samples; the CLI uses it to send only the multi-temperature samples here.
+    ``output_method`` selects the artifact suffix; the public CLI uses
+    ``global_bayes_joint`` so a free-K fit is not named as a van't Hoff alias.
     """
+    out_dir.mkdir(parents=True, exist_ok=True)
     before, note, stem, by_sample, _spectral_table = _prepare(
         ef,
         note_fp,
@@ -582,6 +589,8 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
     isosbestic_points: dict[str, dict[str, float | None]] = {}
     pooled_x_span: dict[str, dict[str, np.ndarray]] = {}
     for sample, entries in sorted(by_sample.items()):
+        if sample_filter is not None and sample not in set(sample_filter):
+            continue
         if not _enough_temperatures(
             entries,
             f"vanthoff-global-bayes: {sample} needs at least two fitted "
@@ -659,10 +668,10 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
             else:
                 idx = well_groups(panel_wells)
                 pooled_x[sample][entry_temp] = axis[np.clip(idx, 0, axis.size - 1)]
-        trace.to_netcdf(out_dir / f"{stem}_{sample}_vanthoff_global_bayes.nc")
+        trace.to_netcdf(out_dir / f"{stem}_{sample}_{output_method}.nc")
         if residual_plots:
             _plot_vanthoff_global_well_scale(
-                out_dir / f"{stem}_{sample}_vanthoff_global_bayes_wells.pdf",
+                out_dir / f"{stem}_{sample}_{output_method}_wells.pdf",
                 sample=sample,
                 entries=entries,
                 trace=trace,
@@ -680,15 +689,32 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
                 float(np.quantile(dh, 0.97)) / 1000.0,
             ),
         )
+        # Keep the paired posterior draws for the joint dH-dS density panel.
+        thermo_data[sample]["enthalpy_draws_kj"] = dh / 1000.0
+        thermo_data[sample]["entropy_draws"] = ds
+        thermo_data[sample]["free_k"] = bool(free_k_used)
         # The sampler's own verdict, alongside the estimate: every other
         # Bayesian method writes it, and without it a reader cannot tell a
         # converged interval from a chain that never moved.
-        diag = trace_diagnostics(trace, summary_var_names=["A"])
+        diag = trace_diagnostics(
+            trace,
+            summary_var_names=["A", *(f"K_{temp}" for temp in temps)],
+        )
+        screen_message = posterior_screen(diag)
+        screen_pass = posterior_interval_pass(diag)
+        thermo_data[sample]["screen_pass"] = screen_pass
+        thermo_data[sample]["screen_message"] = screen_message
         isosbestic_points[sample] = _isosbestic_points(trace, entries)
         for key, panel in entries:
             temp = panel.title.rsplit(" at ", 1)[-1]
             draws_k = np.asarray(trace.posterior[f"K_{temp}"].values).reshape(-1)
             lo, median, hi = (float(v) for v in np.quantile(draws_k, [0.03, 0.5, 0.97]))
+            well_sd_name = f"x_true_{key}_well_sd"
+            x_axis_well_sd = (
+                float(np.median(np.asarray(trace.posterior[well_sd_name].values)))
+                if well_sd_name in trace.posterior
+                else np.nan
+            )
             rows.append({
                 "sample": sample,
                 "temp": temp,
@@ -703,8 +729,12 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
                 "dS_hdi03": float(np.quantile(ds, 0.03)),
                 "dS_hdi97": float(np.quantile(ds, 0.97)),
                 "x_sigma": x_sigmas[key],
+                "x_pool": x_pool,
+                "x_axis_well_sd": x_axis_well_sd,
                 "n": panel.fit.n_wells,
                 "free_k": bool(free_k_used),
+                "screen_pass": screen_pass,
+                "screen_message": screen_message,
                 "r_hat": float(az.rhat(trace, var_names=[f"K_{temp}"])[f"K_{temp}"]),
                 "ess_bulk": float(az.ess(trace, var_names=[f"K_{temp}"])[f"K_{temp}"]),
                 **posterior_columns(diag),
@@ -745,7 +775,7 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
             # one unless the screen is printed beside it.
             rhat_k = float(az.rhat(trace, var_names=[f"K_{temp}"])[f"K_{temp}"])
             ess_k = float(az.ess(trace, var_names=[f"K_{temp}"])[f"K_{temp}"])
-            screen = posterior_screen(diag)
+            screen_text = screen_message if temp == temps[0] else ""
             iso_nm = isosbestic_points.get(sample, {}).get(temp)
             iso_txt = "" if iso_nm is None else f"isosbestic {iso_nm:.1f} nm, "
             messages.append(
@@ -755,7 +785,7 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
                     f"{np.median(draws_k):.3f}, 94% interval "
                     f"[{np.quantile(draws_k, 0.03):.3f}, "
                     f"{np.quantile(draws_k, 0.97):.3f}], "
-                    f"R-hat {rhat_k:.3f}, ESS {ess_k:.0f}{screen}",
+                    f"R-hat {rhat_k:.3f}, ESS {ess_k:.0f}{screen_text}",
                 )
             )
     return _finish(
@@ -764,7 +794,7 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
         out_dir=out_dir,
         stem=stem,
         before=before,
-        method="vanthoff_global_bayes",
+        method=output_method,
         by_sample=by_sample,
         all_panels=all_panels,
         table=pd.DataFrame(rows),

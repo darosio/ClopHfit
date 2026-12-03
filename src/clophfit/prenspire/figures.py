@@ -71,6 +71,10 @@ def _plain_log_label(value: float, _position: str | None) -> str:
 _K_LOG_RATIO = 10.0
 #: Fewer than this many positive K values gives no usable range to judge.
 _K_MIN_POINTS = 2
+#: Expected rank of a draws-by-temperature posterior matrix.
+_POSTERIOR_K_NDIM = 2
+#: A joint posterior needs enough points to show a density.
+_MIN_JOINT_DRAWS = 10
 #: Standardized-residual cut marked on the quantile panel; 3 is the band a normal
 #: interval assumes, and the fraction beyond it is what the panel reports.
 _Z_CUT = 3.0
@@ -562,10 +566,23 @@ def plot_global_temperature_panels(  # ruff: ignore[complex-structure, too-many-
         return path
 
     columns = max(len(scans) for _group, scans, _is_ph in drawable) + 1
-    stacked = thermodynamics is not None and posterior_k is not None
-    extra = int(thermodynamics is not None or posterior_k is not None)
+    thermo_draws = (
+        thermodynamics is not None
+        and "enthalpy_draws_kj" in thermodynamics
+        and "entropy_draws" in thermodynamics
+    )
+    side_panels = [
+        name
+        for name, present in (
+            ("thermo", thermodynamics is not None),
+            ("k_posterior", posterior_k is not None),
+            ("thermo_joint", thermo_draws),
+        )
+        if present
+    ]
+    extra = int(bool(side_panels))
     fig = plt.figure(
-        figsize=(4.0 * columns + 3.0 * extra, 3.6 * len(drawable)),
+        figsize=(4.0 * columns + 3.8 * extra, 3.6 * len(drawable)),
         constrained_layout=True,
     )
     layout = fig.add_gridspec(
@@ -577,19 +594,20 @@ def plot_global_temperature_panels(  # ruff: ignore[complex-structure, too-many-
         [fig.add_subplot(layout[row, col]) for col in range(columns)]
         for row in range(len(drawable))
     ])
-    thermo_ax = None
-    posterior_ax = None
-    if extra:
-        # The side column is always split so a lone panel keeps the same
-        # half-height as the stacked van't Hoff / posterior layout.
-        side = gridspec.GridSpecFromSubplotSpec(4, 1, subplot_spec=layout[:, columns])
-        if stacked:
-            thermo_ax = fig.add_subplot(side[0:2])
-            posterior_ax = fig.add_subplot(side[2:4])
-        elif thermodynamics is not None:
-            thermo_ax = fig.add_subplot(side[1:3])
-        else:
-            posterior_ax = fig.add_subplot(side[1:3])
+    side_axes: dict[str, Any] = {}
+    if side_panels:
+        # Give each diagnostic its own legible panel. The old two-panel side
+        # column squeezed six-temperature K posteriors into a narrow histogram
+        # strip; temperature-aligned ridges need vertical room for their labels.
+        side = gridspec.GridSpecFromSubplotSpec(
+            len(side_panels), 1, subplot_spec=layout[:, columns], hspace=0.35
+        )
+        side_axes = {
+            name: fig.add_subplot(side[row, 0]) for row, name in enumerate(side_panels)
+        }
+    thermo_ax = side_axes.get("thermo")
+    posterior_ax = side_axes.get("k_posterior")
+    thermo_joint_ax = side_axes.get("thermo_joint")
     for row, (group, scans, is_ph) in enumerate(drawable):
         x = np.asarray(group.x, dtype=np.float64)
         fit = group.fit
@@ -806,11 +824,25 @@ def plot_global_temperature_panels(  # ruff: ignore[complex-structure, too-many-
                 np.asarray(thermodynamics["lower_errors"], dtype=np.float64),
                 np.asarray(thermodynamics["upper_errors"], dtype=np.float64),
             ])
-        thermo_ax.errorbar(inv, constants, yerr=yerr, fmt="o", color="k")
+        thermo_ax.errorbar(
+            inv,
+            constants,
+            yerr=yerr,
+            fmt="o",
+            color="k",
+            label="per-temperature posterior",
+        )
         line = np.linspace(float(inv.min()), float(inv.max()), 100)
         value = a + b * (line - center)
-        thermo_ax.plot(line, value if is_ph else 10.0**value, "-k", lw=1)
-        thermo_ax.set_title("van't Hoff")
+        free_k = bool(thermodynamics.get("free_k", False))
+        thermo_ax.plot(
+            line,
+            value if is_ph else 10.0**value,
+            "--k" if free_k else "-k",
+            lw=1,
+            label="derived linear summary" if free_k else "van't Hoff line",
+        )
+        thermo_ax.set_title("Free-K summary" if free_k else "van't Hoff fit")
         thermo_ax.set_xlabel("1000 / T (1/K)")
         thermo_ax.set_ylabel("pKa" if is_ph else "Kd (mM)")
         if not is_ph and _k_scale(constants) == "log":
@@ -837,21 +869,49 @@ def plot_global_temperature_panels(  # ruff: ignore[complex-structure, too-many-
                 va="top",
                 fontsize=8,
             )
+        thermo_ax.legend(fontsize=5.5, frameon=False, loc="lower right")
     if posterior_k is not None and posterior_ax is not None:
         temps = sorted(posterior_k)
         samples = {
             t: np.asarray(posterior_k[t], dtype=np.float64).ravel() for t in temps
         }
         n_draw = min(v.size for v in samples.values())
-        _draw_kd_posteriors(
+        _draw_temperature_k_posteriors(
             posterior_ax,
             np.stack([samples[t][:n_draw] for t in temps], axis=1),
             temps,
-            alpha=0.55,
-            stacked=True,
-            density=True,
+            axis_label="pKa"
+            if bool(thermodynamics and thermodynamics["is_ph"])
+            else "K",
         )
-    fig.suptitle(sample_name, fontsize=11, x=0.01, ha="left")
+    if thermo_joint_ax is not None and thermodynamics is not None:
+        _draw_thermodynamic_posterior(
+            thermo_joint_ax,
+            np.asarray(thermodynamics["enthalpy_draws_kj"], dtype=np.float64),
+            np.asarray(thermodynamics["entropy_draws"], dtype=np.float64),
+        )
+    if thermodynamics is not None and thermodynamics.get("screen_pass") is False:
+        fig.suptitle(
+            f"{sample_name} — INTERVAL SCREEN FAILED",
+            fontsize=11,
+            x=0.01,
+            ha="left",
+            color="#A51C30",
+        )
+    else:
+        fig.suptitle(sample_name, fontsize=11, x=0.01, ha="left")
+    if thermodynamics is not None and thermodynamics.get("screen_message"):
+        fig.text(
+            0.99,
+            0.995,
+            str(thermodynamics["screen_message"]).strip(" !"),
+            ha="right",
+            va="top",
+            fontsize=7.5,
+            color="#A51C30"
+            if thermodynamics.get("screen_pass") is False
+            else "#8A5A00",
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
     if pdf is None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2038,6 +2098,9 @@ def plot_vanthoff_quench(  # ruff: ignore[too-many-arguments]
     spectra: Mapping[str, tuple[Any, Any]] | None = None,
     wells: Sequence[str] = (),
     x_true: np.ndarray | None = None,
+    free_k: bool = False,
+    screen_pass: bool | None = None,
+    screen_message: str = "",
     pdf: PdfPages | None = None,
 ) -> Path:
     """Draw a joint van't Hoff quenching fit: one row per temperature, plus dH.
@@ -2086,6 +2149,14 @@ def plot_vanthoff_quench(  # ruff: ignore[too-many-arguments]
         ``(n_draw, n_conc, n_rep)`` latent chloride. The ladder was dispensed
         once, so one axis serves every temperature and this is not indexed by
         temperature.
+    free_k : bool
+        Show the linear relation as a derived summary rather than a constraint
+        imposed on the per-temperature Kd posteriors.
+    screen_pass : bool | None
+        Whether the trace passed the interval policy's sampler screen; a failed
+        interval is labeled on the figure, not just in the table.
+    screen_message : str
+        Diagnostic warning or screen failure to display beside the figure title.
     pdf : PdfPages | None
         An open writer to append to.
 
@@ -2103,8 +2174,9 @@ def plot_vanthoff_quench(  # ruff: ignore[too-many-arguments]
     fig = plt.figure(
         figsize=(4.2 * (n_left + 3), 4.2 * n_temp), constrained_layout=True
     )
-    # the scans, one titration column, then the van't Hoff panel above the Kd
-    # posteriors, as the whole-spectrum van't Hoff figure lays them out
+    # scans and titrations occupy the temperature rows; the right side is three
+    # readable summaries: the temperature relation, per-temperature Kd ridges,
+    # and the joint enthalpy/entropy posterior.
     gs = fig.add_gridspec(n_temp, n_left + 2)
 
     for r in range(n_temp):
@@ -2130,7 +2202,8 @@ def plot_vanthoff_quench(  # ruff: ignore[too-many-arguments]
             title=f"{temps[r]} C",
         )
 
-    vh_ax = fig.add_subplot(gs[0, -1])
+    side = gs[:, -1].subgridspec(3, 1, hspace=0.45)
+    vh_ax = fig.add_subplot(side[0, 0])
     kelvin = np.array([float(t) + 273.15 for t in temps])
     inv = 1.0 / kelvin
     xs = inv * 1000.0
@@ -2151,7 +2224,13 @@ def plot_vanthoff_quench(  # ruff: ignore[too-many-arguments]
     span = max(inv.max() - inv.min(), 1e-6)
     grid_ext = np.linspace(inv.min() - span, inv.max() + span, 100)
     fitted = 10.0 ** (a_draws[:, None] + b_draws[:, None] * (grid_ext[None, :] - m_inv))
-    vh_ax.plot(grid_ext * 1000.0, np.median(fitted, axis=0), "-k", lw=1.0)
+    vh_ax.plot(
+        grid_ext * 1000.0,
+        np.median(fitted, axis=0),
+        "--k" if free_k else "-k",
+        lw=1.0,
+        label="derived linear summary" if free_k else "van't Hoff relation",
+    )
     for k, t in enumerate(temps):
         vh_ax.annotate(
             f"{t} C",
@@ -2165,27 +2244,37 @@ def plot_vanthoff_quench(  # ruff: ignore[too-many-arguments]
     vh_ax.set_ylabel("Kd (mM)")
     # dH carries the title, as the whole-spectrum van't Hoff figure writes it:
     # the enthalpy is the panel's answer, not an annotation beside the line
+    relation_title = "Free-K linear summary" if free_k else "Van't Hoff relation"
     vh_ax.set_title(
-        f"van't Hoff\n\u0394H = {np.median(dh_kj):.1f} "
+        f"{relation_title}\n\u0394H = {np.median(dh_kj):.1f} "
         f"[{np.quantile(dh_kj, 0.03):.1f}, {np.quantile(dh_kj, 0.97):.1f}] kJ/mol",
         fontsize=9,
     )
+    vh_ax.legend(fontsize=6, frameon=False, loc="best")
     vh_ax.text(
         0.03,
-        0.05,
-        f"\u0394S {np.median(entropy):.0f} J/mol/K, "
+        0.03,
         f"protein spread {np.median(sigma_protein):.3f}",
         transform=vh_ax.transAxes,
+        fontsize=6,
         va="bottom",
-        ha="left",
-        fontsize=7,
     )
-    kd_ax = fig.add_subplot(gs[1:, -1])
-    # Kd down the vertical axis, as the whole-spectrum van't Hoff figure has it:
-    # the reader compares a posterior against the line above without turning
-    # their head, and both axes carry the same quantity
-    _draw_kd_posteriors(kd_ax, kd_t, temps, alpha=0.55, density=True)
-    fig.suptitle(f"{title}: joint chloride quenching over temperature")
+    kd_ax = fig.add_subplot(side[1, 0])
+    _draw_temperature_k_posteriors(kd_ax, kd_t, temps, axis_label="Kd (mM)")
+    thermo_ax = fig.add_subplot(side[2, 0])
+    _draw_thermodynamic_posterior(thermo_ax, dh_kj, entropy)
+    status = " — INTERVAL SCREEN FAILED" if screen_pass is False else ""
+    fig.suptitle(f"{title}: joint chloride quenching over temperature{status}")
+    if screen_message:
+        fig.text(
+            0.99,
+            0.995,
+            screen_message.strip(" !"),
+            ha="right",
+            va="top",
+            fontsize=7,
+            color="#A51C30" if screen_pass is False else "#8A5A00",
+        )
     if pdf is None:
         fig.savefig(path, bbox_inches="tight")
     else:
@@ -2359,6 +2448,138 @@ def _draw_k_histogram(
     ax.set_title(title, fontsize=9, loc="left")  # type: ignore[attr-defined]
     ax.set_xlabel(label)  # type: ignore[attr-defined]
     ax.set_ylabel("draw count")  # type: ignore[attr-defined]
+
+
+def _draw_temperature_k_posteriors(
+    ax: object,
+    draws: np.ndarray,
+    temps: Sequence[str],
+    *,
+    axis_label: str,
+) -> None:
+    """Draw one horizontal posterior ridge per temperature, with median and HDI.
+
+    The ridges use one common K axis and binning, so overlap is comparable
+    between temperatures. Unlike several narrow histograms stacked in a side
+    strip, each temperature has a named lane; the dot is the median and the
+    centre line is the 94 % interval.
+    """
+    values = np.asarray(draws, dtype=np.float64)
+    if values.ndim != _POSTERIOR_K_NDIM or values.shape[1] != len(temps):
+        msg = f"draws must be (n_draw, n_temp), got {values.shape} for {len(temps)} temperatures"
+        raise ValueError(msg)
+    if not values.size or not np.isfinite(values).all():
+        msg = "posterior K draws must be finite and non-empty"
+        raise ValueError(msg)
+    is_log = _k_scale(values.ravel()) == "log"
+    coordinate = np.log10(values) if is_log else values
+    lo_axis = float(np.min(coordinate))
+    hi_axis = float(np.max(coordinate))
+    span = hi_axis - lo_axis
+    pad = max(span * 0.06, abs(hi_axis) * 1e-6, 1e-9)
+    edges = np.linspace(lo_axis - pad, hi_axis + pad, 42)
+    centers = (edges[:-1] + edges[1:]) / 2.0
+    centers_display = np.power(10.0, centers) if is_log else centers
+    colors = ["#4C78A8", "#F58518", "#54A24B", "#B279A2", "#E45756", "#72B7B2"]
+    for i, _temp in enumerate(temps):
+        lane = len(temps) - i - 1
+        hist, _ = np.histogram(coordinate[:, i], bins=edges)
+        smooth = np.convolve(hist.astype(np.float64), [0.25, 0.5, 0.25], mode="same")
+        ridge = smooth / max(float(np.max(smooth)), 1.0) * 0.34
+        color = colors[i % len(colors)]
+        ax.fill_between(  # type: ignore[attr-defined]
+            centers_display,
+            lane - ridge,
+            lane + ridge,
+            color=color,
+            alpha=0.38,
+            lw=0,
+            step="mid",
+        )
+        lo, median, hi = np.quantile(values[:, i], [0.03, 0.5, 0.97])
+        ax.plot([lo, hi], [lane, lane], color=color, lw=1.5, zorder=3)  # type: ignore[attr-defined]
+        ax.scatter(  # type: ignore[attr-defined]
+            [median],
+            [lane],
+            color=color,
+            edgecolor="white",
+            linewidth=0.6,
+            s=22,
+            zorder=4,
+        )
+    if is_log:
+        from matplotlib.ticker import FuncFormatter  # ruff: ignore[import-outside-top-level]
+
+        ax.set_xscale("log")  # type: ignore[attr-defined]
+        ax.xaxis.set_major_formatter(FuncFormatter(_plain_log_label))  # type: ignore[attr-defined]
+    ax.set_yticks(np.arange(len(temps)))  # type: ignore[attr-defined]
+    ax.set_yticklabels([f"{temp} °C" for temp in reversed(temps)])  # type: ignore[attr-defined]
+    ax.set_ylim(-0.5, len(temps) - 0.5)  # type: ignore[attr-defined]
+    ax.set_xlabel(axis_label)  # type: ignore[attr-defined]
+    ax.set_title("Per-temperature posterior", fontsize=9)  # type: ignore[attr-defined]
+    ax.text(  # type: ignore[attr-defined]
+        0.02,
+        0.02,
+        "dot: median; line: 94% interval",
+        transform=ax.transAxes,  # type: ignore[attr-defined]
+        fontsize=6.5,
+        va="bottom",
+    )
+
+
+def _draw_thermodynamic_posterior(
+    ax: object,
+    enthalpy_kj: np.ndarray,
+    entropy: np.ndarray,
+) -> None:
+    """Draw the joint dH-dS posterior as a binned density, not separate marginals.
+
+    dH and dS are strongly correlated because both are derived from the same
+    van't Hoff coefficients. A hexagonal density plot is rank-tolerant (unlike a
+    Gaussian KDE when the cloud is nearly one-dimensional) and shows that
+    covariance without smoothing it into a misleading two-dimensional blob.
+    """
+    dh = np.asarray(enthalpy_kj, dtype=np.float64).ravel()
+    ds = np.asarray(entropy, dtype=np.float64).ravel()
+    live = np.isfinite(dh) & np.isfinite(ds)
+    dh, ds = dh[live], ds[live]
+    if dh.size < _MIN_JOINT_DRAWS:
+        msg = (
+            f"joint thermodynamic posterior needs at least {_MIN_JOINT_DRAWS} draws, "
+            f"got {dh.size}"
+        )
+        raise ValueError(msg)
+    corr = float(np.corrcoef(dh, ds)[0, 1])
+    ax.hexbin(  # type: ignore[attr-defined]
+        dh,
+        ds,
+        gridsize=32,
+        mincnt=1,
+        bins="log",
+        cmap="Blues",
+        linewidths=0.0,
+    )
+    dh_q = np.quantile(dh, [0.03, 0.5, 0.97])
+    ds_q = np.quantile(ds, [0.03, 0.5, 0.97])
+    # Dotted marginal bounds and the median cross describe projections of the
+    # joint cloud; they are not a rectangular joint credible region.
+    for value in (dh_q[0], dh_q[2]):
+        ax.axvline(value, color="#4C78A8", alpha=0.55, lw=0.7, ls=":")  # type: ignore[attr-defined]
+    for value in (ds_q[0], ds_q[2]):
+        ax.axhline(value, color="#F58518", alpha=0.55, lw=0.7, ls=":")  # type: ignore[attr-defined]
+    ax.scatter([dh_q[1]], [ds_q[1]], marker="x", color="black", s=28, zorder=4)  # type: ignore[attr-defined]
+    ax.set_xlabel("ΔH (kJ/mol)")  # type: ignore[attr-defined]
+    ax.set_ylabel("ΔS (J/mol/K)")  # type: ignore[attr-defined]
+    ax.set_title(f"Joint thermodynamic posterior (r = {corr:+.2f})", fontsize=9)  # type: ignore[attr-defined]
+    ax.text(  # type: ignore[attr-defined]
+        0.02,
+        0.02,
+        f"94% marginal ranges: ΔH [{dh_q[0]:.1f}, {dh_q[2]:.1f}], "
+        f"ΔS [{ds_q[0]:.1f}, {ds_q[2]:.1f}]",
+        transform=ax.transAxes,  # type: ignore[attr-defined]
+        fontsize=5.8,
+        va="bottom",
+    )
 
 
 def _draw_kd_posteriors(  # ruff: ignore[too-many-arguments]

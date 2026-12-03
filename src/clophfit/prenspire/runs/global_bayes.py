@@ -146,7 +146,7 @@ def _plot_global_bayes(
     plot_global_bayes_panels(pdf_path, groups)
 
 
-def run_global_bayes(  # ruff: ignore[too-many-arguments, too-many-statements]
+def run_global_bayes(  # ruff: ignore[too-many-arguments, too-many-statements, complex-structure]
     ef: EnspireFile,
     note_fp: Path,
     out_dir: Path,
@@ -173,19 +173,28 @@ def run_global_bayes(  # ruff: ignore[too-many-arguments, too-many-statements]
     ppc: bool = False,
     x_sigma_model: str = "constant",
     residual_plots: bool = False,
+    sample_filter: Sequence[str] | None = None,
 ) -> EnspireRunResult[NamedTuple]:
     """Shared whole-spectrum Bayesian pipeline behind the two fitters.
 
     Same generative model and reporting for free-species
     (:func:`fit_spectra_global_bayes`) and marginalized-species
     (:func:`fit_spectra_global_bayes_marginal`) inference; ``suffix`` names the
-    output files, ``label`` the console line.
+    output files, ``label`` the console line. ``sample_filter`` restricts a call
+    to named samples; the CLI uses it to send single-temperature groups here
+    while routing multi-temperature groups to the joint free-K runner, without
+    fitting one sample twice.
     """
     before = _snapshot(out_dir)
     messages: list[EnspireMessage] = []
     note = Note(note_fp).note
     samples = note[note["Name"] != "buffer"]
     buffers = note[note["Name"] == "buffer"]
+    if sample_filter is not None:
+        selected = set(sample_filter)
+        samples = samples[samples["Name"].astype(str).isin(selected)]
+        selected_temps = set(samples["Temp"].astype(str))
+        buffers = buffers[buffers["Temp"].astype(str).isin(selected_temps)]
     wanted = scans or ("exc_anionic",)
     lam_map = shared_isosbestic(ef, note, isosbestic, buffer=buffer)
     rows: list[dict[str, object]] = []

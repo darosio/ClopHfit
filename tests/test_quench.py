@@ -648,6 +648,8 @@ def test_vanthoff_quench_residual_plots_survive_the_shared_axis(
     )
     assert table.Kd.notna().all()
     assert table.free_k.all()
+    assert table.screen_pass.isin([True, False]).all()
+    assert table.screen_message.notna().all()
     assert next(out.glob("*_vanthoff_quench_bayes.pdf")).stat().st_size > 1000
     # one joint figure per sample: the shared panels are drawn once, not per
     # temperature
@@ -875,7 +877,7 @@ def test_correct_loading_and_isosbestic_normalisation_are_mutually_exclusive(
         [
             "--out", str(tmp_path), "enspire",
             str(data / "E08.csv"), str(data / "E08_note.csv"),
-            "--method", "vanthoff-global-bayes",
+            "--method", "global-bayes",
             "--normalise-isosbestic", "auto", "--correct-loading",
             "--draws", "20", "--chains", "1",
         ],

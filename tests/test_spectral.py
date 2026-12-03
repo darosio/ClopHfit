@@ -961,9 +961,41 @@ def test_global_temperature_panels_combine_rows_for_one_sample(tmp_path: Path) -
     eff = EnspireFile(DATA / "G10.csv")
     note = Note(DATA / "NTT-G10_note.csv").note
     run = fit_titrations_spectral(eff, note, buffer=True)
+    panels = list(run.panels.values())
+    temps = sorted({panel.title.rsplit(" at ", 1)[-1] for panel in panels}, key=float)
+    constants = np.asarray([
+        panel.fit.K
+        for panel in sorted(panels, key=lambda p: float(p.title.rsplit(" at ", 1)[-1]))
+    ])
+    rng = np.random.default_rng(17)
+    inv = np.asarray([1000.0 / (float(temp) + 273.15) for temp in temps])
+    slope, intercept = np.polyfit(inv, constants, deg=1)
+    center = float(np.mean(inv))
+    thermodynamics = {
+        "temps": temps,
+        "constants": constants.tolist(),
+        "errors": [0.02] * len(temps),
+        "lower_errors": [0.02] * len(temps),
+        "upper_errors": [0.02] * len(temps),
+        "is_ph": True,
+        "free_k": True,
+        "a": float(intercept + slope * center),
+        "b": float(slope),
+        "inverse_temperature_center": center,
+        "enthalpy": 42.0,
+        "enthalpy_interval": (38.0, 46.0),
+        "enthalpy_draws_kj": rng.normal(42.0, 2.0, size=1200),
+        "entropy_draws": rng.normal(-20.0, 1.5, size=1200),
+    }
+    posterior_k = {
+        temp: rng.normal(constant, 0.02, size=1200)
+        for temp, constant in zip(temps, constants, strict=True)
+    }
     out = plot_global_temperature_panels(
         tmp_path / "NTT-G10_panels.pdf",
-        list(run.panels.values()),
+        panels,
+        thermodynamics=thermodynamics,
+        posterior_k=posterior_k,
     )
 
     assert out.exists()

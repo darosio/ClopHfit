@@ -65,6 +65,7 @@ from clophfit.fitting.spectral import (
 from clophfit.prenspire import (
     bands as bands_module,
 )
+from clophfit.prenspire.provenance import write_provenance
 from clophfit.prenspire.runs.band import run_bands
 from clophfit.prenspire.runs.batch import run_batch
 from clophfit.prenspire.runs.bayes_band import run_bayes
@@ -772,9 +773,7 @@ def _dry_run_validation(inputs: _DryRunInputs) -> None:
             "vanthoff-band",
             "vanthoff-bayes",
             "vanthoff-global",
-            "vanthoff-global-bayes",
             "quench-bayes",
-            "vanthoff-quench-bayes",
             "bayes",
             "all",
         ],
@@ -783,10 +782,11 @@ def _dry_run_validation(inputs: _DryRunInputs) -> None:
     default="band",
     show_default=True,
     help=(
-        "Choose a band, single-temperature whole-spectrum, or joint van't Hoff fit. "
-        "vanthoff-band and vanthoff-bayes fit named spectral bands across temperatures. "
-        "vanthoff-global jointly fits raw spectra with shared thermodynamic parameters; "
-        "vanthoff-global-bayes samples the same raw-spectrum model and requires --x-sigma."
+        "Choose a band, whole-spectrum, or chloride-quenching fit. "
+        "`global-bayes` and `quench-bayes` route each sample with multiple "
+        "temperatures to the joint shared-loading model with free K per temperature; "
+        "one-temperature samples use the existing single-temperature fit. "
+        "Use --no-free-k or --no-free-kd to impose a van't Hoff line instead."
     ),
 )
 @click.option("--join", "joins", multiple=True, metavar="CSV:NOTE", help="Additional export:note pair to fit together with the first, for a titration split over several EnSpire files. The exports must carry disjoint measurement labels; notes are concatenated with their Temp values and written next to the outputs as <stem>_joined_note.csv. Use a van't Hoff method to fit one thermodynamic relation across temperatures.")  # fmt: skip
@@ -795,21 +795,21 @@ def _dry_run_validation(inputs: _DryRunInputs) -> None:
 @click.option("--screen", default=bands_module.DEFAULT_SCREEN, show_default=True, help="Point screen for --method band, as method:threshold:min_keep. 'studentized' takes a family-wise alpha and a Bonferroni-corrected Student-t cutoff; 'mad' takes a robust z. Pass 'none' to fit every point.")  # fmt: skip
 @click.option("--min-rho", default=0.8, show_default=True, help="For --method band: smallest |Spearman rho| between a band and the titrant, taken within each replicate row, for that band to carry K. A flat band has no K to give.")  # fmt: skip
 @click.option("--band-name", "band_names", multiple=True, type=click.Choice(["exc_anionic", "exc_neutral", "em_exc420", "em_exc278"]), help="Bands allowed into the shared K; repeatable. Default is the two direct readouts (exc_anionic + em_exc420); exc_neutral and em_exc278 are reported but not fitted by default.")  # fmt: skip
-@click.option("--scan", "scans", multiple=True, type=click.Choice(["exc", "em420", "em278"]), help="Whole scans for --method global, vanthoff-global, vanthoff-global-bayes and quench-bayes: exc is the excitation scan; em420 and em278 are emission scans excited at 420 and 278 nm. Repeatable. Default is exc only: on the 25-plate readout sweep, adding em420 widened the between-session spread (see clophfit/prenspire/spectral_run.py), so all-scans is offered for comparison, not as the default.")  # fmt: skip
+@click.option("--scan", "scans", multiple=True, type=click.Choice(["exc", "em420", "em278"]), help="Whole scans for --method global, vanthoff-global, global-bayes and quench-bayes: exc is the excitation scan; em420 and em278 are emission scans excited at 420 and 278 nm. Repeatable. Default is exc only: on the 25-plate readout sweep, adding em420 widened the between-session spread (see clophfit/prenspire/spectral_run.py), so all-scans is offered for comparison, not as the default.")  # fmt: skip
 @click.option("--seed", type=int, default=0, show_default=True, help="NUTS seed for --method bayes; fixes the posterior draws so the 94 % HDI is reproducible run to run.")  # fmt: skip
 @click.option("--draws", type=int, default=4000, show_default=True, help="Posterior draws per chain for the Bayesian methods (tuning is half of that). The band-level ones sample in under a minute; each whole-spectrum one takes proportionally longer per draw, so budget minutes-per-scan there.")  # fmt: skip
 @click.option("--chains", type=click.IntRange(min=1), default=4, show_default=True, help="MCMC chains for the Bayesian methods. Four chains are the sanity floor for R-hat: a lost or label-flipped chain is cheap insurance when it can be seen, and a fixed --seed stays reproducible whether the chains run sequentially or in parallel.")  # fmt: skip
 @click.option("--cores", type=click.IntRange(min=1), help="CPU cores for --method bayes chain parallelism. Unset runs the chains in parallel (PyMC default, capped at the core count); 1 runs them sequentially.")  # fmt: skip
 @click.option("--target-accept", type=float, help="NUTS target acceptance for --method bayes, in (0, 1). Unset keeps the sampler default; higher (e.g. 0.9) trades step size for better mixing.")  # fmt: skip
 @click.option("--acid-state", is_flag=True, help="For --method global-bayes and global-bayes-marginal (pH plates): add the third acid state the two-state model cannot represent - the recurrent signal drop of the most acidic well that stays a straight line in the label ratio. Same conventions as --method global (band-level acid_scale): the acid state gets its own pK below K and its own plateau, E2_; the circle of acidic wells the user notes across many EnSpire plates is the case in point.")  # fmt: skip
-@click.option("--x-sigma", type=str, default=None, help="For --method bayes, global-bayes, vanthoff-bayes and vanthoff-global-bayes: prior SD on each well's true axis value - x_true ~ N(note value, sigma), per well, in the axis's own units (pH, or mM on ligand plates). The note value is an instrument reading, not an exact level, so a latent axis is a defensible option: 'auto' pools the note's replicate-row spread per index column (A04/B04/C04 are the same nominal target) into the sigma, a number (e.g. 0.15) fixes it. Default: the axis is fixed at the note values; the whole-spectrum Bayesian methods require it.")  # fmt: skip
+@click.option("--x-sigma", type=str, default=None, help="For --method bayes, global-bayes and vanthoff-bayes: prior SD on each well's true axis value - x_true ~ N(note value, sigma), per well, in the axis's own units (pH, or mM on ligand plates). The note value is an instrument reading, not an exact level, so a latent axis is a defensible option: 'auto' pools the note's replicate-row spread per index column (A04/B04/C04 are the same nominal target) into the sigma, a number (e.g. 0.15) fixes it. Default: the axis is fixed at the note values; the whole-spectrum Bayesian methods require it.")  # fmt: skip
 @click.option("--x-sigma-model", type=click.Choice(["constant", "proportional"]), default="constant", show_default=True, help="How --x-sigma scales across the wells of one sample. 'constant' applies it to every well, which is right on a pH axis where the electrode error is absolute. 'proportional' makes the SD sigma*value per well, which is what a serial dilution does: the 0/5/10/20/40/80/200/500/1000 mM chloride ladder is pipetted as 0-200 uL of a 1 M stock into 200 uL, so a 1 %% volumetric CV implies a Cl SD from 0.05 to 10 mM - a 200-fold spread no single number can express, where a constant sigma is too wide at the dilute end and too tight at the top. The blank keeps a small absolute floor, since a proportional error vanishes at zero and would pin that well.")  # fmt: skip
 @click.option("--u-vol", "u_file", type=click.Path(exists=True, dir_okay=False), default=None, help="For --method quench-bayes: a cl_u.csv with the per-condition volumetric chloride uncertainty (columns Cl,u_vol in mM, one row per condition). These are the DISPENSING errors only: the shared 1 M stock error is one parameter of the model, so folding it in here would claim the ladder's concentrations are independent when they are not. Without this file the vector is derived from the dilution design (--quench-total-ul, --quench-stock), assuming a pipette with a 0.2 %% relative floor and a 0.05 uL absolute floor.")  # fmt: skip
 @click.option("--quench-total-ul", type=float, default=202.0, show_default=True, help="For --method quench-bayes: final assay volume in uL, used only to derive --u-vol. The A08 plates dispensed 200 uL of salt mixture plus 2 uL of protein.")  # fmt: skip
 @click.option("--quench-stock", type=float, default=1000.0, show_default=True, help="For --method quench-bayes: NaCl stock concentration in mM, used only to derive --u-vol.")  # fmt: skip
-@click.option("--correct-loading/--no-correct-loading", "correct_loading", default=False, show_default=True, help="For --method vanthoff-global-bayes: divide each well's measured spectrum by its fitted protein factor before drawing the panels. Every well carries its own protein amount - on E08 the factors span 0.67-1.12, so two wells differ by 1.7x in every curve whatever their pH - and drawing them raw hides the isosbestic crossing both panels mark. Off by default because it changes the panels' units from the measured fluorescence to per-unit-protein.")  # fmt: skip
-@click.option("--free-k/--no-free-k", "free_pk", default=None, help="For --method vanthoff-global-bayes: fit one free pKa per temperature instead of tying the temperatures with a single van't Hoff line, and derive dH and dS from the pKa draws. The wells and their protein factor stay shared across temperatures, and each temperature keeps its own pH axis. Unset decides per sample: on for three or more temperatures, where the line is a testable claim and the free fit is what tests it, off for a pair, where the line is the same two-parameter model written the other way. A single temperature defines no slope and is refused.")  # fmt: skip
-@click.option("--free-kd/--no-free-kd", "free_k", default=True, show_default=True, help="For --method vanthoff-quench-bayes: fit one Kd per temperature instead of tying the temperatures with a single van't Hoff line, and derive dH and dS from the Kd draws. The temperatures still share what the plate actually shares - one protein factor per well and one dispensed chloride ladder - because the same wells are read at each temperature. On by default: at a pair of temperatures the line is the same two-parameter model, so the Kd is identical and the line only adds an assumption about the spacing. --no-free-kd restores it for comparison.")  # fmt: skip
+@click.option("--correct-loading/--no-correct-loading", "correct_loading", default=False, show_default=True, help="For the multi-temperature joint mode of --method global-bayes: divide each well's measured spectrum by its fitted protein factor before drawing the panels. Every well carries its own protein amount - on E08 the factors span 0.67-1.12, so two wells differ by 1.7x in every curve whatever their pH - and drawing them raw hides the isosbestic crossing both panels mark. Off by default because it changes the panels' units from the measured fluorescence to per-unit-protein.")  # fmt: skip
+@click.option("--free-k/--no-free-k", "free_pk", default=None, help="For --method global-bayes with multiple temperatures: free one pKa per temperature (default), deriving dH and dS from those draws. The wells/loading stay shared and each temperature keeps its own pH axis. --no-free-k instead imposes the van't Hoff line. One-temperature samples use the ordinary single-temperature fit and have no dH.")  # fmt: skip
+@click.option("--free-kd/--no-free-kd", "free_k", default=None, help="For --method quench-bayes with multiple temperatures: fit one Kd per temperature by default, while sharing one protein factor per well and the dispensed chloride ladder. --no-free-kd imposes one van't Hoff line. One-temperature samples use the ordinary single-temperature fit and have no dH.")  # fmt: skip
 @click.option("--quench-spectra", is_flag=True, help="For --method quench-bayes: fit the full-resolution variant (one background and amplitude per wavelength, profiled out) instead of one amplitude per channel. It costs a few seconds rather than one and is diagnostic only: the scans' peaks do not shift with chloride, so it does not change Kd, and it reads the same two channels.")  # fmt: skip
 @click.option("--robust/--no-robust", "robust", default=True, show_default=True, help="For --method bayes: Student-t (nu = 3) likelihood, which down-weights outliers; --no-robust gives a plain Normal, i.e. maximum likelihood with the latent axis still on.")  # fmt: skip
 @click.option("--bayes-screen", type=str, default=None, help="For --method bayes: point screen applied to the readouts before sampling, in the --screen form (e.g. studentized:0.05:5). A well flagged in any band is dropped from every band, so the posterior and the band fit see the same wells and the latent axis stays shared. Off by default: --robust instead down-weights outliers, which is not the same as deleting them.")  # fmt: skip
@@ -970,7 +970,7 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
     global_strata: str,
     global_average_repeats: bool,
     vanthoff_no_well_scale: bool,
-    free_k: bool,
+    free_k: bool | None,
     free_pk: bool | None,
     global_qc: float | None,
     inspect: bool,
@@ -1008,11 +1008,10 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
         "global-bayes",
         "global-bayes-marginal",
         "vanthoff-bayes",
-        "vanthoff-global-bayes",
     }:
         ctx.fail(
             "--x-sigma sets a latent-axis prior for --method bayes, global-bayes, "
-            "global-bayes-marginal, vanthoff-bayes and vanthoff-global-bayes; the "
+            "global-bayes-marginal and vanthoff-bayes; the "
             "quench methods model the chloride axis from --u-vol instead, so it "
             "would be silently ignored here"
         )
@@ -1021,9 +1020,7 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
         "global-bayes",
         "global-bayes-marginal",
         "vanthoff-global",
-        "vanthoff-global-bayes",
         "quench-bayes",
-        "vanthoff-quench-bayes",
         "all",
     }
     if scans and method not in scan_methods:
@@ -1057,17 +1054,21 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
         )
     if vanthoff_no_well_scale and method != "vanthoff-global":
         ctx.fail("--vanthoff-no-well-scale applies only to --method vanthoff-global")
-    if not free_k and method != "vanthoff-quench-bayes":
+    if (
+        ctx.get_parameter_source("free_k").name != "DEFAULT"  # type: ignore[attr-defined]
+        and method != "quench-bayes"
+    ):
+        ctx.fail("--free-kd/--no-free-kd applies only to --method quench-bayes")
+    if (
+        free_k is False
+        and method == "quench-bayes"
+        and len(_temperature_sample_partition(Path(note_f))[1]) == 0
+    ):
+        ctx.fail("--no-free-kd needs at least one sample with multiple temperatures")
+    if free_pk is not None and method != "global-bayes":
         ctx.fail(
-            "--no-free-kd selects the van't Hoff line of --method "
-            "vanthoff-quench-bayes; the other methods have no joint model whose "
-            "K could be tied"
-        )
-    if free_pk is not None and method != "vanthoff-global-bayes":
-        ctx.fail(
-            f"--free-k frees one pKa per temperature in --method "
-            f"vanthoff-global-bayes (got --method {method}); the chloride joint "
-            "model has --free-kd instead"
+            "--free-k selects the per-temperature pKa model of --method "
+            "global-bayes for multi-temperature samples"
         )
     if global_average_repeats and (
         method != "vanthoff-global"
@@ -1093,13 +1094,15 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
         "global-bayes",
         "global-bayes-marginal",
         "vanthoff-bayes",
-        "vanthoff-global-bayes",
     }
     # Only the whole-spectrum fitters build the pooled latent axis; the band-level
     # `bayes` and `vanthoff-bayes` fit named bands and never receive x_pool, so
     # accepting it there would silently fit the free axis while the guard above
     # let the user believe the axis was pooled.
-    pool_methods = {"global-bayes", "global-bayes-marginal", "vanthoff-global-bayes"}
+    pool_methods = {
+        "global-bayes",
+        "global-bayes-marginal",
+    }
     if method not in pool_methods and (x_pool != "free" or x_groups != "column"):
         ctx.fail(
             f"--x-pool and --x-groups shape the whole-spectrum latent axis "
@@ -1128,7 +1131,6 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
         x_pool = "free"
     species_min_methods = {
         "vanthoff-global",
-        "vanthoff-global-bayes",
         "global",
         "global-bayes",
         "global-bayes-marginal",
@@ -1159,9 +1161,7 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
         "global-bayes",
         "global-bayes-marginal",
         "vanthoff-global",
-        "vanthoff-global-bayes",
         "quench-bayes",
-        "vanthoff-quench-bayes",
         "all",
     }
     if residual_plots and method not in residual_methods:
@@ -1186,26 +1186,15 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
             f"(got --method {method}); the whole-spectrum and van't Hoff "
             "posteriors are fixed at a Normal likelihood"
         )
-    if correct_loading and method in {"quench-bayes", "vanthoff-quench-bayes"}:
+    if correct_loading and method == "quench-bayes":
         ctx.fail(
-            "--correct-loading divides each well's spectrum by its fitted "
-            "protein factor, and only --method vanthoff-global-bayes draws "
-            "that correction; the quenching figures already normalise each "
-            "well's fraction at its own zero-chloride amplitude, which removes "
-            "the same loading, and their spectra panel is not corrected"
+            "--correct-loading divides whole spectra by their fitted protein factor; "
+            "the quench figures already normalize each well to its own zero-chloride "
+            "amplitude, so the same correction is already present"
         )
-    if (
-        correct_loading
-        and method != "vanthoff-global-bayes"
-        and method
-        not in {
-            "quench-bayes",
-            "vanthoff-quench-bayes",
-        }
-    ):
+    if correct_loading and method != "global-bayes":
         ctx.fail(
-            f"--correct-loading draws the per-well loading correction of "
-            f"--method vanthoff-global-bayes (got --method {method})"
+            "--correct-loading applies to the whole-spectrum --method global-bayes"
         )
     if correct_loading and iso is not None:
         # Both estimate the same per-well scale. Dividing by the isosbestic
@@ -1317,85 +1306,120 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
                     provenance=run_provenance,
                 ).messages
             )
-        if method == "vanthoff-global-bayes":
-            if x_sigma is None:
+        if method == "quench-bayes":
+            single_names, multi_names = _temperature_sample_partition(Path(note_f))
+            if free_k is not None and not multi_names:
                 ctx.fail(
-                    "--method vanthoff-global-bayes requires --x-sigma "
-                    "(auto or a titrant-axis SD)"
+                    "--free-kd/--no-free-kd needs a sample with multiple temperatures"
                 )
-            _echo_messages(
-                run_vanthoff_global_bayes(
+            if quench_spectra and multi_names:
+                ctx.fail(
+                    "--quench-spectra is available for one-temperature quench-bayes; "
+                    "the multi-temperature joint model fits one amplitude per channel"
+                )
+            quench_tables: list[pd.DataFrame] = []
+            if single_names:
+                single_out = (
+                    Path(out) / "quench_bayes_single_temperature"
+                    if multi_names
+                    else Path(out)
+                )
+                single_runs = run_quench_bayes(
                     ef,
                     Path(note_f),
-                    Path(out),
+                    single_out,
+                    u_file=None if u_file is None else Path(u_file),
                     buffer=buffer,
-                    x_sigma=x_sigma,
                     seed=seed,
                     draws=draws,
                     chains=chains,
                     cores=cores,
                     target_accept=target_accept,
-                    scans=scan_bands,
-                    isosbestic=iso,
-                    iso_band=3.0 if iso_band is None else iso_band,
-                    species_min=species_min,
+                    spectra=quench_spectra,
                     residual_plots=residual_plots,
-                    x_pool=x_pool,
-                    x_groups=x_groups,
-                    correct_loading=correct_loading,
-                    free_k=free_pk,
-                    provenance=run_provenance,
-                ).messages
-            )
-        if method == "quench-bayes":
-            runs = run_quench_bayes(
-                ef,
-                Path(note_f),
-                Path(out),
-                u_file=None if u_file is None else Path(u_file),
-                buffer=buffer,
-                seed=seed,
-                draws=draws,
-                chains=chains,
-                cores=cores,
-                target_accept=target_accept,
-                spectra=quench_spectra,
-                residual_plots=residual_plots,
-                scans=scans,
-                total_ul=quench_total_ul,
-                stock_mmol=quench_stock,
-            )
-            table = pd.concat([r.table for r in runs], ignore_index=True)
-            stem = Path(note_f).name.removesuffix("_note.csv")
-            table.to_csv(Path(out) / f"{stem}_K_quench_bayes.csv", index=False)
-            for r in runs:
-                print(
-                    f"{r.sample} at {r.temp}: Kd {r.table.Kd.iloc[0]:.2f} mM "
-                    f"[{r.table.hdi03.iloc[0]:.2f}, {r.table.hdi97.iloc[0]:.2f}] "
-                    f"sigma_protein {r.table.sigma_protein.iloc[0]:.3f} "
-                    f"({r.table.n_conc.iloc[0]}x{r.table.n_rep.iloc[0]}x"
-                    f"{r.table.n_channel.iloc[0]})"
+                    scans=scans,
+                    total_ul=quench_total_ul,
+                    stock_mmol=quench_stock,
+                    sample_filter=single_names if multi_names else None,
                 )
-        if method == "vanthoff-quench-bayes":
-            table = run_vanthoff_quench_bayes(
-                ef,
-                Path(note_f),
-                Path(out),
-                u_file=None if u_file is None else Path(u_file),
-                buffer=buffer,
-                seed=seed,
-                draws=draws,
-                chains=chains,
-                cores=cores,
-                target_accept=target_accept,
-                scans=scans,
-                residual_plots=residual_plots,
-                total_ul=quench_total_ul,
-                stock_mmol=quench_stock,
-                free_k=free_k,
+                quench_tables.extend(
+                    r.table.assign(fit_mode="single-temperature")
+                    if multi_names
+                    else r.table
+                    for r in single_runs
+                )
+                for r in single_runs:
+                    print(
+                        f"{r.sample} at {r.temp}: Kd {r.table.Kd.iloc[0]:.2f} mM "
+                        f"[{r.table.hdi03.iloc[0]:.2f}, {r.table.hdi97.iloc[0]:.2f}] "
+                        f"sigma_protein {r.table.sigma_protein.iloc[0]:.3f} "
+                        f"({r.table.n_conc.iloc[0]}x{r.table.n_rep.iloc[0]}x"
+                        f"{r.table.n_channel.iloc[0]})"
+                    )
+            if multi_names:
+                joint_out = Path(out) / "quench_bayes_multiple_temperatures"
+                joint_table = run_vanthoff_quench_bayes(
+                    ef,
+                    Path(note_f),
+                    joint_out,
+                    u_file=None if u_file is None else Path(u_file),
+                    buffer=buffer,
+                    seed=seed,
+                    draws=draws,
+                    chains=chains,
+                    cores=cores,
+                    target_accept=target_accept,
+                    scans=scans,
+                    residual_plots=residual_plots,
+                    total_ul=quench_total_ul,
+                    stock_mmol=quench_stock,
+                    free_k=free_k is not False,
+                    sample_filter=multi_names,
+                    output_suffix="quench_bayes_joint",
+                )
+                quench_tables.append(
+                    joint_table.assign(
+                        fit_mode=(
+                            "joint-free-Kd"
+                            if free_k is not False
+                            else "joint-vanthoff-line"
+                        )
+                    )
+                )
+            table = (
+                pd.concat(quench_tables, ignore_index=True)
+                if quench_tables
+                else pd.DataFrame()
             )
+            if not table.empty:
+                table["_temp_order"] = pd.to_numeric(table["temp"], errors="coerce")
+                table = table.sort_values(["sample", "_temp_order"], kind="stable")
+                table = table.drop(columns="_temp_order").reset_index(drop=True)
+            Path(out).mkdir(parents=True, exist_ok=True)
             stem = Path(note_f).name.removesuffix("_note.csv")
-            table.to_csv(Path(out) / f"{stem}_K_vanthoff_quench_bayes.csv", index=False)
+            output_table = Path(out) / f"{stem}_K_quench_bayes.csv"
+            table.to_csv(output_table, index=False)
+            if multi_names:
+                options = {
+                    **run_provenance,
+                    "automatic_temperature_routing": {
+                        "single_temperature": list(single_names),
+                        "multiple_temperatures": list(multi_names),
+                        "joint_model": "free Kd"
+                        if free_k is not False
+                        else "van't Hoff line",
+                    },
+                }
+                write_provenance(
+                    Path(out) / f"{stem}_K_quench_bayes.json",
+                    inputs={"data": str(ef.file), "note": note_f},
+                    options=options,
+                    outputs=[
+                        output_table.name,
+                        *(["quench_bayes_single_temperature/"] if single_names else []),
+                        "quench_bayes_multiple_temperatures/",
+                    ],
+                )
         if method == "vanthoff-bayes":
             _echo_messages(
                 run_vanthoff_bayes(
@@ -1437,11 +1461,47 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
         if method == "global-bayes":
             if x_sigma is None:
                 ctx.fail("--method global-bayes requires --x-sigma (auto or a pH SD)")
-            _echo_messages(
-                run_global_bayes(
+            single_names, multi_names = _temperature_sample_partition(Path(note_f))
+            if free_pk is not None and not multi_names:
+                ctx.fail(
+                    "--free-k/--no-free-k needs a sample with multiple temperatures"
+                )
+            if multi_names and acid_state:
+                ctx.fail(
+                    "--acid-state is not supported by the automatic multi-temperature "
+                    "joint fit; run a single-temperature fit explicitly"
+                )
+            if multi_names and ppc:
+                ctx.fail(
+                    "--ppc is not yet implemented for the automatic multi-temperature "
+                    "joint fit"
+                )
+            if multi_names and x_sigma_model != "constant":
+                ctx.fail(
+                    "the automatic multi-temperature global-bayes fit currently "
+                    "requires --x-sigma-model constant"
+                )
+            if correct_loading and not multi_names:
+                ctx.fail(
+                    "--correct-loading requires a multi-temperature global-bayes fit"
+                )
+            if multi_names and single_names and correct_loading:
+                ctx.fail(
+                    "--correct-loading is only drawn by the joint fit, but this note "
+                    "also contains single-temperature samples"
+                )
+            global_tables: list[pd.DataFrame] = []
+            messages: list[EnspireMessage] = []
+            if single_names:
+                single_out = (
+                    Path(out) / "global_bayes_single_temperature"
+                    if multi_names
+                    else Path(out)
+                )
+                single_result = run_global_bayes(
                     ef,
                     Path(note_f),
-                    Path(out),
+                    single_out,
                     fitter=fit_spectra_global_bayes,
                     suffix="global_bayes",
                     label="global Bayes",
@@ -1463,8 +1523,83 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
                     x_groups=x_groups,
                     provenance=run_provenance,
                     ppc=ppc,
-                ).messages
+                    sample_filter=single_names if multi_names else None,
+                )
+                global_tables.append(
+                    single_result.table.assign(fit_mode="single-temperature")
+                    if multi_names
+                    else single_result.table
+                )
+                messages.extend(single_result.messages)
+            if multi_names:
+                joint_out = Path(out) / "global_bayes_multiple_temperatures"
+                joint_result = run_vanthoff_global_bayes(
+                    ef,
+                    Path(note_f),
+                    joint_out,
+                    buffer=buffer,
+                    x_sigma=x_sigma,
+                    seed=seed,
+                    draws=draws,
+                    chains=chains,
+                    cores=cores,
+                    target_accept=target_accept,
+                    scans=scan_bands,
+                    isosbestic=iso,
+                    iso_band=3.0 if iso_band is None else iso_band,
+                    species_min=species_min,
+                    residual_plots=residual_plots,
+                    x_pool=x_pool,
+                    x_groups=x_groups,
+                    correct_loading=correct_loading,
+                    free_k=free_pk is not False,
+                    sample_filter=multi_names,
+                    output_method="global_bayes_joint",
+                    provenance=run_provenance,
+                )
+                global_tables.append(
+                    joint_result.table.assign(
+                        fit_mode="joint-free-pKa"
+                        if free_pk is not False
+                        else "joint-vanthoff-line"
+                    )
+                )
+                messages.extend(joint_result.messages)
+            table = (
+                pd.concat(global_tables, ignore_index=True)
+                if global_tables
+                else pd.DataFrame()
             )
+            if not table.empty:
+                table["_temp_order"] = pd.to_numeric(table["temp"], errors="coerce")
+                table = table.sort_values(["sample", "_temp_order"], kind="stable")
+                table = table.drop(columns="_temp_order").reset_index(drop=True)
+            Path(out).mkdir(parents=True, exist_ok=True)
+            stem = Path(note_f).name.removesuffix("_note.csv")
+            output_table = Path(out) / f"{stem}_K_global_bayes.csv"
+            table.to_csv(output_table, index=False)
+            if multi_names:
+                options = {
+                    **run_provenance,
+                    "automatic_temperature_routing": {
+                        "single_temperature": list(single_names),
+                        "multiple_temperatures": list(multi_names),
+                        "joint_model": "free pKa"
+                        if free_pk is not False
+                        else "van't Hoff line",
+                    },
+                }
+                write_provenance(
+                    Path(out) / f"{stem}_K_global_bayes.json",
+                    inputs={"data": str(ef.file), "note": note_f},
+                    options=options,
+                    outputs=[
+                        output_table.name,
+                        *(["global_bayes_single_temperature/"] if single_names else []),
+                        "global_bayes_multiple_temperatures/",
+                    ],
+                )
+            _echo_messages(messages)
         if method == "global-bayes-marginal":
             if x_sigma is None:
                 ctx.fail(
@@ -1501,6 +1636,18 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
         raise click.UsageError(str(err)) from err
     except EnspireRunError as err:
         raise click.ClickException(str(err)) from err
+
+
+def _temperature_sample_partition(
+    note_fp: Path,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Partition sample names by whether they have one or multiple temperatures."""
+    note = pd.read_csv(note_fp)
+    samples = note[note["Name"].astype(str).str.lower() != "buffer"]
+    n_temps = samples.groupby("Name", sort=True)["Temp"].nunique()
+    single = tuple(str(name) for name, count in n_temps.items() if count == 1)
+    multiple = tuple(str(name) for name, count in n_temps.items() if count > 1)
+    return single, multiple
 
 
 def _echo_messages(messages: Sequence[EnspireMessage]) -> None:

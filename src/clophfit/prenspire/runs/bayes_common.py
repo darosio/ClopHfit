@@ -70,33 +70,72 @@ def _diag_number(diag: Mapping[str, object], key: str) -> float | None:
     return out if np.isfinite(out) else None
 
 
-def posterior_screen(diag: Mapping[str, object]) -> str:
-    """Say whether a posterior passed the sampler's screening floors.
+def posterior_interval_pass(diag: Mapping[str, object]) -> bool:
+    """Whether the interval policy's four sampler floors all pass.
 
-    The floors are screening values, not convergence criteria: no divergences,
-    rank r-hat below 1.01, bulk ESS above 400, energy BFMI above 0.3. Passing them
-    still does not establish that the model is identified or the priors sensible,
-    and the line stays silent when all four pass.
+    A missing diagnostic is not evidence of a passing value. Maximum tree depth
+    is reported separately as a sampler warning; the manuscript's interval
+    policy is divergences, R-hat, bulk ESS and BFMI.
     """
-    problems: list[str] = []
     divergences = _diag_number(diag, "n_divergences")
-    if divergences:
-        problems.append(f"{divergences:.0f} divergences")
     rhat = _diag_number(diag, "rhat_max")
-    if rhat is not None and rhat > _RHAT_SCREEN:
-        problems.append(f"r-hat {rhat:.3f}")
     ess = _diag_number(diag, "ess_bulk_min")
-    if ess is not None and ess < _ESS_BULK_SCREEN:
-        problems.append(f"bulk ESS {ess:.0f}")
     bfmi = _diag_number(diag, "bfmi")
-    if bfmi is not None and bfmi < _BFMI_SCREEN:
-        problems.append(f"BFMI {bfmi:.2f}")
+    return (
+        divergences is not None
+        and divergences <= 0.0
+        and rhat is not None
+        and rhat < _RHAT_SCREEN
+        and ess is not None
+        and ess > _ESS_BULK_SCREEN
+        and bfmi is not None
+        and bfmi > _BFMI_SCREEN
+    )
+
+
+def posterior_screen(  # ruff: ignore[complex-structure]
+    diag: Mapping[str, object],
+) -> str:
+    """Report interval-screen failures separately from tree-depth warnings.
+
+    The interval policy's four screening floors are no divergences, rank R-hat
+    below 1.01, bulk ESS above 400 and BFMI above 0.3. Reaching maximum tree
+    depth is still printed as a warning because it can signal costly geometry,
+    but by itself it does not fail the interval policy.
+    """
+    failures: list[str] = []
+    divergences = _diag_number(diag, "n_divergences")
+    if divergences is None:
+        failures.append("divergence count unavailable")
+    elif divergences > 0:
+        failures.append(f"{divergences:.0f} divergences")
+    rhat = _diag_number(diag, "rhat_max")
+    if rhat is None:
+        failures.append("R-hat unavailable")
+    elif rhat >= _RHAT_SCREEN:
+        failures.append(f"R-hat {rhat:.3f}")
+    ess = _diag_number(diag, "ess_bulk_min")
+    if ess is None:
+        failures.append("bulk ESS unavailable")
+    elif ess <= _ESS_BULK_SCREEN:
+        failures.append(f"bulk ESS {ess:.0f}")
+    bfmi = _diag_number(diag, "bfmi")
+    if bfmi is None:
+        failures.append("BFMI unavailable")
+    elif bfmi <= _BFMI_SCREEN:
+        failures.append(f"BFMI {bfmi:.2f}")
     depth = _diag_number(diag, "reached_max_treedepth_frac")
+    warnings: list[str] = []
     if depth is not None and depth > _TREEDEPTH_SCREEN:
-        problems.append(f"{100 * depth:.0f}% at max tree depth")
-    if not problems:
+        warnings.append(f"{100 * depth:.0f}% at max tree depth")
+    out = []
+    if failures:
+        out.append("interval screen failed: " + ", ".join(failures))
+    if warnings:
+        out.append("sampler warning: " + ", ".join(warnings))
+    if not out:
         return ""
-    return "  ! screen: " + ", ".join(problems) + " (screening only, not proof)"
+    return "  ! " + "; ".join(out)
 
 
 def posterior_columns(diag: Mapping[str, object]) -> dict[str, object]:

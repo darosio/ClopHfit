@@ -365,6 +365,7 @@ def run_quench_bayes(  # ruff: ignore[too-many-arguments]
     scans: Sequence[str] = (),
     total_ul: float = DEFAULT_TOTAL_UL,
     stock_mmol: float = DEFAULT_STOCK_MM,
+    sample_filter: Sequence[str] | None = None,
 ) -> list[QuenchRun]:
     """Fit every sample's chloride ladder and write one trace per fit.
 
@@ -406,6 +407,9 @@ def run_quench_bayes(  # ruff: ignore[too-many-arguments]
         Final assay volume, uL, for the derived uncertainty.
     stock_mmol : float
         Stock concentration, mM, for the derived uncertainty.
+    sample_filter : Sequence[str] | None
+        Optional sample names to fit; the automatic CLI uses this to keep the
+        single-temperature runner off samples routed to the joint model.
 
     Returns
     -------
@@ -429,6 +433,8 @@ def run_quench_bayes(  # ruff: ignore[too-many-arguments]
     runs: list[QuenchRun] = []
     pages: list[Any] = []
     samples = note[note["Name"].astype(str).str.lower() != "buffer"]
+    if sample_filter is not None:
+        samples = samples[samples["Name"].astype(str).isin(set(sample_filter))]
     chosen = channels_for_scans(scans)
     if len(chosen) < _MIN_CHANNELS:
         warnings.warn(
@@ -825,7 +831,7 @@ def channels_for_scans(scans: Sequence[str]) -> tuple[tuple[str, str], ...]:
     return keep
 
 
-def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments]
+def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-statements]
     ef: EnspireFile,
     note_fp: Path,
     out_dir: Path,
@@ -842,6 +848,8 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments]
     total_ul: float = DEFAULT_TOTAL_UL,
     stock_mmol: float = DEFAULT_STOCK_MM,
     free_k: bool = True,
+    sample_filter: Sequence[str] | None = None,
+    output_suffix: str = "vanthoff_quench_bayes",
 ) -> pd.DataFrame:
     """Fit every sample's chloride ladders jointly across its temperatures.
 
@@ -893,6 +901,12 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments]
         Free one Kd per temperature instead of tying the temperatures with a
         van't Hoff line; ``dH`` is then derived from the Kd draws. The default,
         because at a pair the two parameterisations are the same model.
+    sample_filter : Sequence[str] | None
+        Optional sample names to fit when the note also contains samples handled
+        by a different temperature mode.
+    output_suffix : str
+        Trace and joint-figure suffix; the automatic CLI uses
+        ``quench_bayes_joint`` instead of a van't Hoff alias.
 
     Returns
     -------
@@ -908,9 +922,17 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments]
     """
     import arviz as az  # ruff: ignore[import-outside-top-level]  # type: ignore[import-untyped]
 
+    from clophfit.fitting.model_validation import (  # ruff: ignore[import-outside-top-level]
+        trace_diagnostics,
+    )
     from clophfit.fitting.quench import (  # ruff: ignore[import-outside-top-level]
         VanthoffQuenchData,
         fit_vanthoff_quench_bayes,
+    )
+    from clophfit.prenspire.runs.bayes_common import (  # ruff: ignore[import-outside-top-level]
+        posterior_columns,
+        posterior_interval_pass,
+        posterior_screen,
     )
 
     note = pd.read_csv(note_fp)
@@ -918,6 +940,8 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments]
     out_dir.mkdir(parents=True, exist_ok=True)
     channels = channels_for_scans(scans)
     samples = note[note["Name"].astype(str).str.lower() != "buffer"]
+    if sample_filter is not None:
+        samples = samples[samples["Name"].astype(str).isin(set(sample_filter))]
     rows: list[dict[str, object]] = []
     for name, group in samples.groupby("Name", sort=True):
         ladders: list[Any] = []
@@ -968,25 +992,38 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments]
             cores=cores,
             target_accept=0.99 if target_accept is None else target_accept,
         )
-        trace.to_netcdf(out_dir / f"{stem}_{name}_vanthoff_quench_bayes.nc")
+        trace.to_netcdf(out_dir / f"{stem}_{name}_{output_suffix}.nc")
+        diag = trace_diagnostics(
+            trace,
+            summary_var_names=[
+                "A",
+                "B",
+                "log10Kd_T" if free_k_used else "Kd_T",
+            ],
+        )
+        screen_message = posterior_screen(diag)
+        screen_pass = posterior_interval_pass(diag)
         _write_vanthoff_quench_figure(
-            out_dir / f"{stem}_{name}_vanthoff_quench_bayes.pdf",
+            out_dir / f"{stem}_{name}_{output_suffix}.pdf",
             name=str(name),
             data=data,
             ladders=ladders,
             trace=trace,
+            screen_pass=screen_pass,
+            screen_message=screen_message,
             spectra=scans_by_temp[0],
             wells=wells_by_temp[0],
             residual_plots=residual_plots,
             u_vol=u_vol,
             out_dir=out_dir,
             stem=stem,
+            output_suffix=output_suffix,
         )
         dh = np.asarray(trace.posterior["dH_J_mol"].values).ravel()
         ds = np.asarray(trace.posterior["dS_J_molK"].values).ravel()
         kd_t = np.asarray(trace.posterior["Kd_T"].values).reshape(-1, len(temps))
-        # the sampler's own verdict, so a reader can tell an interval from a
-        # chain that never moved (the table drops fits that fail this screen)
+        # Preserve a failed sampler screen as a diagnostic; do not silently
+        # substitute independent fits, which use a different model.
         divergences = int(np.sum(np.asarray(trace.sample_stats["diverging"].values)))
         ess = float(az.ess(trace, var_names=["A"])["A"])
         for k, temp in enumerate(temps):
@@ -1007,9 +1044,12 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments]
                 "n_rep": data.n_rep,
                 "n_channel": data.n_channel,
                 "free_k": bool(free_k_used),
+                "screen_pass": screen_pass,
+                "screen_message": screen_message,
                 "r_hat": float(az.rhat(trace, var_names=["A"])["A"]),
                 "ess_bulk": ess,
                 "n_div": divergences,
+                **posterior_columns(diag),
             })
             print(
                 f"{name} at {temp}: Kd {np.median(kd):.2f} mM "
@@ -1018,7 +1058,8 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments]
         dh_lo = float(np.quantile(dh, 0.03)) / 1000.0
         dh_hi = float(np.quantile(dh, 0.97)) / 1000.0
         print(
-            f"{name}: dH {np.median(dh) / 1000:.1f} kJ/mol [{dh_lo:.1f}, {dh_hi:.1f}]"
+            f"{name}: dH {np.median(dh) / 1000:.1f} kJ/mol "
+            f"[{dh_lo:.1f}, {dh_hi:.1f}]{screen_message}"
         )
         if dh_hi - dh_lo > _WIDE_DH_KJ:
             print(
@@ -1036,14 +1077,17 @@ def _write_vanthoff_quench_figure(  # ruff: ignore[too-many-arguments]
     data: VanthoffQuenchData,
     ladders: Sequence[Any],
     trace: object,
+    screen_pass: bool,
+    screen_message: str,
     spectra: dict[str, Any],
     wells: Sequence[str],
     u_vol: ArrayF,
     residual_plots: bool,
     out_dir: Path,
     stem: str,
+    output_suffix: str,
 ) -> Path:
-    """Write a joint van't Hoff fit's figure, and its residuals if asked."""
+    """Write a joint quench figure and residuals under the selected output suffix."""
     import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
 
     from clophfit.prenspire.figures import (  # ruff: ignore[import-outside-top-level]
@@ -1076,14 +1120,22 @@ def _write_vanthoff_quench_figure(  # ruff: ignore[too-many-arguments]
         x_true=np.asarray(post["x_true"].values).reshape(
             -1, ladders[0].n_conc, ladders[0].n_rep
         ),
+        free_k="log10Kd_T" in post,
+        screen_pass=screen_pass,
+        screen_message=screen_message,
     )
     plt.close("all")
     if residual_plots:
         # one figure per sample: the loading and the chloride axis are shared by
         # the temperatures, so they are drawn once and each temperature adds its
         # own ladder and residual row
+        residual_suffix = (
+            "vanthoff_residuals"
+            if output_suffix == "vanthoff_quench_bayes"
+            else f"{output_suffix}_residuals"
+        )
         plot_quench_joint_residuals(
-            out_dir / f"{stem}_{name}_vanthoff_residuals.pdf",
+            out_dir / f"{stem}_{name}_{residual_suffix}.pdf",
             title=str(name),
             conc=ladders[0].conc,
             temps=[str(t) for t in data.temps],

@@ -324,20 +324,26 @@ def test_cli_global_bayes_pools_columns_on_a_two_temperature_note(
     assert table["K"].notna().all()
     assert (table["x_pool"] == "partial").all()
     assert table["x_axis_well_sd"].notna().all()
+    assert table["free_k"].all()
+    assert (table["fit_mode"] == "joint-free-pKa").all()
 
 
 @pytest.mark.slow
-def test_cli_global_bayes_ppc_runs_on_a_two_temperature_note(
+def test_cli_global_bayes_ppc_runs_on_a_single_temperature_note(
     tmp_path: Path, runner: CliRunner
 ) -> None:
-    """``--ppc`` must survive the panel figure's extra field in the group tuple.
+    """The single-temperature global-bayes path continues to write its PPC.
 
-    Regression: adding the per-scan peaks to the figure data made the posterior
-    predictive check unpack seven fields from an eight-field tuple, so every
-    ``--method global-bayes --ppc`` run crashed *after* the fit, losing the whole
-    output folder.
+    `--ppc` is not yet implemented for the automatic multi-temperature joint
+    model, so this retains the targeted check for the ordinary per-temperature
+    fitter and its group-data tuple.
     """
     data = tpath / "EnSpire"
+    lines = (data / "NTT-G10_note.csv").read_text().splitlines()
+    note = tmp_path / "NTT-G10_single_note.csv"
+    note.write_text(
+        "\n".join([lines[0], *(line for line in lines[1:] if ",20.0," in line)]) + "\n"
+    )
     out = tmp_path / "ppc"
     out.mkdir()
     result = runner.invoke(
@@ -347,7 +353,7 @@ def test_cli_global_bayes_ppc_runs_on_a_two_temperature_note(
             str(out),
             "enspire",
             str(data / "G10.csv"),
-            str(data / "NTT-G10_note.csv"),
+            str(note),
             "--method",
             "global-bayes",
             "--x-pool",
