@@ -52,6 +52,7 @@ from clophfit.prenspire.runs.bayes_common import (
     posterior_columns,
     posterior_screen,
     resolve_x_sigma,
+    x_sigma_requests_fixed,
 )
 from clophfit.prenspire.runs.common import (
     EnspireMessage,
@@ -725,7 +726,11 @@ def run_vanthoff_bayes(  # ruff: ignore[too-many-arguments]
         # error model the per-temperature fitters use
         one = note[note["Name"] == name]
         sigma = resolve_x_sigma(x_sigma, info.is_ph, one, str(name), temps[0], messages)
-        if x_sigma is not None and sigma is None:
+        if (
+            x_sigma is not None
+            and sigma is None
+            and not x_sigma_requests_fixed(x_sigma)
+        ):
             msg = "--method vanthoff-bayes could not resolve --x-sigma for this note"
             raise EnspireRunError(msg)
         axis_tie = _vanthoff_axis_tie(

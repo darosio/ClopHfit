@@ -719,9 +719,24 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
         # The sampler's own verdict, alongside the estimate: every other
         # Bayesian method writes it, and without it a reader cannot tell a
         # converged interval from a chain that never moved.
+        # exact names: the screen must summarise what the table reports, not
+        # every variable whose name happens to contain the pattern. ArviZ's
+        # substring matching made "A" match amplitude_* and every x_true_*_anchor,
+        # so an ill-mixed auxiliary blocked a clean K. The latent-axis
+        # hyperparameters are summarised separately and reported as such.
         diag = trace_diagnostics(
             trace,
-            summary_var_names=["A", *(f"K_{temp}" for temp in temps)],
+            summary_var_names=[
+                *(f"K_{temp}" for temp in temps),
+                "dH_J_mol",
+                "dS_J_molK",
+            ],
+            summary_filter_vars=None,
+        )
+        axis_diag = trace_diagnostics(
+            trace,
+            summary_var_names=["^x_true_.*_(group_sd|well_sd|anchor)$"],
+            summary_filter_vars="regex",
         )
         screen_message = posterior_screen(diag)
         screen_pass = posterior_interval_pass(diag)
@@ -759,6 +774,8 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
                 "free_k": bool(free_k_used),
                 "screen_pass": screen_pass,
                 "screen_message": screen_message,
+                "axis_rhat_max": axis_diag.get("rhat_max", np.nan),
+                "axis_ess_bulk_min": axis_diag.get("ess_bulk_min", np.nan),
                 "r_hat": float(az.rhat(trace, var_names=[f"K_{temp}"])[f"K_{temp}"]),
                 "ess_bulk": float(az.ess(trace, var_names=[f"K_{temp}"])[f"K_{temp}"]),
                 **posterior_columns(diag),

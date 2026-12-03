@@ -1435,8 +1435,17 @@ def trace_diagnostics(  # ruff: ignore[too-many-statements]
     *,
     compute_loo: bool = False,
     summary_var_names: list[str] | None = None,
+    summary_filter_vars: str | None = "like",
 ) -> dict[str, _t.Any]:
-    """Collect basic MCMC and optional LOO diagnostics from a PyMC trace."""
+    """Collect basic MCMC and optional LOO diagnostics from a PyMC trace.
+
+    ``summary_var_names`` are matched by ``summary_filter_vars``: ArviZ's
+    ``"like"`` (substring) by default, ``"regex"`` for a pattern, or ``None``
+    for exact names. Substring matching is the historical default and is a trap
+    for short names - ``"A"`` matches ``amplitude_*`` and every
+    ``x_true_*_anchor`` - which silently widened the reported screen to
+    auxiliary variables the caller never meant to summarise.
+    """
     row: dict[str, _t.Any] = {}
 
     try:  # ruff: ignore[too-many-statements-in-try-clause]
@@ -1502,7 +1511,9 @@ def trace_diagnostics(  # ruff: ignore[too-many-statements]
     try:  # ruff: ignore[too-many-statements-in-try-clause]
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            summary = az.summary(trace, var_names=summary_var_names, filter_vars="like")
+            summary = az.summary(
+                trace, var_names=summary_var_names, filter_vars=summary_filter_vars
+            )
         if "r_hat" in summary:
             row["rhat_max"] = float(summary["r_hat"].max(skipna=True))
         if "ess_bulk" in summary:

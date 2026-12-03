@@ -197,6 +197,16 @@ def lam_for(
     return lam_map.get((str(name), float(str(temp))))
 
 
+#: Words that ask for the axis to stay at the recorded values. Omitting the
+#: option does the same; spelling it out is allowed so a caller can be explicit.
+_FIXED_AXIS_WORDS = frozenset({"none", "fixed", "off"})
+
+
+def x_sigma_requests_fixed(value: str | None) -> bool:
+    """Whether ``--x-sigma`` was given as a request to keep the axis fixed."""
+    return value is not None and value.strip().lower() in _FIXED_AXIS_WORDS
+
+
 def resolve_x_sigma(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
     x_sigma: str | None,
     is_ph: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
@@ -219,6 +229,11 @@ def resolve_x_sigma(  # ruff: ignore[too-many-arguments, too-many-positional-arg
         return None
     one = cast("pd.DataFrame", one)
     xcol = "pH" if is_ph else "Cl"
+    if x_sigma_requests_fixed(x_sigma):
+        # the axis stays at the recorded values; this is what omitting the
+        # option does, and saying so is friendlier than a parse error when the
+        # caller wants to be explicit about it
+        return None
     if x_sigma.strip().lower() == "auto":
         sigma = bands_module.estimate_x_error_sigma(one["Well"], one[xcol])
         if sigma is None:
@@ -234,11 +249,18 @@ def resolve_x_sigma(  # ruff: ignore[too-many-arguments, too-many-positional-arg
     try:
         sigma = float(x_sigma)
     except ValueError:
-        msg = "--x-sigma must be 'auto' or a number, e.g. 0.15"
+        msg = (
+            "--x-sigma must be 'auto', a number (e.g. 0.15), or 'none' to keep "
+            "the axis fixed at the recorded values - which is also what "
+            "omitting the option does"
+        )
         raise EnspireInputError(msg) from None
     if sigma < X_SIGMA_MIN_PH:
         units = "pH" if is_ph else "mM"
-        msg = f"--x-sigma must be >= {X_SIGMA_MIN_PH} {units} (or 'auto')"
+        msg = (
+            f"--x-sigma must be >= {X_SIGMA_MIN_PH} {units}, or 'auto', or "
+            "'none' for a fixed axis"
+        )
         raise EnspireInputError(msg)
     if not is_ph:
         axis = one[xcol].to_numpy(dtype=np.float64)
