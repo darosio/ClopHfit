@@ -22,7 +22,7 @@ from clophfit.prenspire.bands import (
     fit_titrations,
     screen_bands,
 )
-from clophfit.prenspire.spectral import isosbestic_by_group
+from clophfit.prenspire.spectral_run import isosbestic_by_group
 from clophfit.prenspire.thermo import vanthoff_curves
 
 DATA = Path(__file__).parent / "EnSpire"

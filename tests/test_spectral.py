@@ -7,6 +7,7 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 import pymc as pm  # type: ignore[import-untyped]
 import pytest
 
@@ -14,15 +15,25 @@ from clophfit.fitting.bayes import create_x_true_pooled, well_groups
 from clophfit.fitting.models import binding_1site
 from clophfit.fitting.spectral import (
     SpectralFit,
+    _VanthoffGroup,
     fit_spectra_global,
     fit_spectra_global_bayes,
+    fit_spectra_vanthoff_global,
+    fit_spectra_vanthoff_global_boot,
     observed_fraction,
     paired_delta,
     posterior_predictive_check,
 )
 from clophfit.prenspire import EnspireFile, Note, bands as bands_module
-from clophfit.prenspire.figures import plot_global_panels
-from clophfit.prenspire.spectral import (
+from clophfit.prenspire.figures import (
+    plot_global_panels,
+    plot_global_temperature_panels,
+)
+from clophfit.prenspire.runs import vanthoff_global as vg_module
+from clophfit.prenspire.runs.global_fit import run_global
+from clophfit.prenspire.runs.vanthoff_global import run_vanthoff_global
+from clophfit.prenspire.spectral_run import (
+    FitPanel,
     fit_titrations_spectral,
     isosbestic_scale,
     normalise_to_isosbestic,
@@ -106,6 +117,238 @@ def test_hill_slope() -> None:
     )
     fit = fit_spectra_global(X_PH, {"exc": (LAM, y)}, fit_hill=True, jackknife=False)
     assert fit.hill == pytest.approx(0.6, abs=0.1)
+
+
+def test_joint_spectral_vanthoff_recovers_temperature_linked_constants() -> None:
+    """Raw spectra at both temperatures share one recoverable K(T) relation."""
+    groups = {}
+    for temp, k in (("20.0", 7.8), ("37.0", 7.2)):
+        spectra, *_ = _spectra(k, amount_sd=0.02, seed=int(float(temp)))
+        initial = fit_spectra_global(
+            X_PH,
+            {"exc": (LAM, spectra)},
+            well_scale=True,
+            jackknife=False,
+        )
+        groups[temp] = (
+            temp,
+            X_PH,
+            {"exc": (LAM, spectra)},
+            True,
+            initial,
+        )
+
+    fit = fit_spectra_vanthoff_global(groups)
+
+    assert fit.k_by_temp["20.0"][0] == pytest.approx(7.8, abs=0.15)
+    assert fit.k_by_temp["37.0"][0] == pytest.approx(7.2, abs=0.15)
+
+
+def test_dark_bound_spectra_recover_k_without_free_well_amplitudes() -> None:
+    """With exact amounts, intensity alone identifies a dark-bound K."""
+    k_true = 11.3
+    x = np.tile(np.array([0.0, 5.0, 10.0, 20.0, 40.0, 80.0, 200.0, 500.0, 1000.0]), 3)
+    lam = np.arange(400.0, 520.0)
+    free_spectrum = np.exp(-0.5 * ((lam - 475.0) / 13.0) ** 2)
+    groups: dict[str, _VanthoffGroup] = {}
+    for temp in ("20.0", "37.0"):
+        y = free_spectrum[:, None] * (k_true / (k_true + x))[None, :]
+        spectra = {"exc": (lam, y)}
+        initial = fit_spectra_global(
+            x, spectra, is_ph=False, well_scale=False, jackknife=False
+        )
+        groups[temp] = (temp, x, spectra, False, initial)
+
+    fit = fit_spectra_vanthoff_global(groups, well_scale=False)
+
+    assert fit.k_by_temp["20.0"][0] == pytest.approx(k_true, abs=1e-7)
+    assert fit.k_by_temp["37.0"][0] == pytest.approx(k_true, abs=1e-7)
+
+
+def _vanthoff_groups(amount_sd: float = 0.03) -> dict[str, _VanthoffGroup]:
+    groups: dict[str, _VanthoffGroup] = {}
+    for temp, k in (("20.0", 7.8), ("37.0", 7.2)):
+        spectra, *_ = _spectra(k, amount_sd=amount_sd, seed=int(float(temp)))
+        initial = fit_spectra_global(
+            X_PH,
+            {"exc": (LAM, spectra)},
+            well_scale=True,
+            jackknife=False,
+        )
+        groups[temp] = (
+            temp,
+            X_PH,
+            {"exc": (LAM, spectra)},
+            True,
+            initial,
+        )
+    return groups
+
+
+def test_joint_vanthoff_bootstrap_brackets_the_point_estimate() -> None:
+    """Resampling whole wells brackets the shared-(a, b) K at each temperature."""
+    groups = _vanthoff_groups()
+    fit, draws, dh_draws = fit_spectra_vanthoff_global_boot(groups, n_boot=120, seed=0)
+    assert dh_draws.size == 120
+    assert np.isfinite(dh_draws).all()
+    for temp in ("20.0", "37.0"):
+        lo, hi = np.quantile(draws[temp], [0.03, 0.97])
+        assert lo < fit.k_by_temp[temp][0] < hi
+        assert 0 < hi - lo < 1.0
+
+
+def test_joint_vanthoff_bootstrap_is_seed_reproducible() -> None:
+    """The same seed reproduces the draws; a different seed does not."""
+    groups = _vanthoff_groups()
+    _fit, a, dh_a = fit_spectra_vanthoff_global_boot(groups, n_boot=60, seed=3)
+    _fit, b, dh_b = fit_spectra_vanthoff_global_boot(groups, n_boot=60, seed=3)
+    _fit, c, dh_c = fit_spectra_vanthoff_global_boot(groups, n_boot=60, seed=4)
+    assert np.array_equal(a["20.0"], b["20.0"])
+    assert not np.array_equal(a["20.0"], c["20.0"])
+    assert np.array_equal(dh_a, dh_b)
+    assert not np.array_equal(dh_a, dh_c)
+
+
+def test_joint_vanthoff_bootstrap_strata_resamples_within_columns() -> None:
+    """Column strata keep every replicate spanning the titration axis."""
+    groups = _vanthoff_groups()
+    columns = [str(i % 8 + 1).zfill(2) for i in range(X_PH.size)]
+    fit, draws, _dh_draws = fit_spectra_vanthoff_global_boot(
+        groups, n_boot=60, seed=1, strata={"20.0": columns, "37.0": columns}
+    )
+    k = fit.k_by_temp["20.0"][0]
+    lo, hi = np.quantile(draws["20.0"], [0.03, 0.97])
+    assert lo < k < hi
+
+
+@pytest.mark.slow
+def test_run_vanthoff_global_boot_reports_a_well_cluster_interval(
+    tmp_path: Path,
+) -> None:
+    """The runner swaps the naive SE for the bootstrap median and interval."""
+    ef = EnspireFile(DATA / "G10.csv")
+    result = run_vanthoff_global(
+        ef,
+        DATA / "NTT-G10_note.csv",
+        tmp_path,
+        buffer=True,
+        n_boot=60,
+        strata="column",
+    )
+    table = result.table
+    assert {
+        "hdi03",
+        "hdi97",
+        "dH_hdi03_J_mol",
+        "dH_hdi97_J_mol",
+        "dH_hdi03_kJ_mol",
+        "dH_hdi97_kJ_mol",
+    } <= set(table.columns)
+    assert (table.dH_hdi03_J_mol < table.dH_hdi97_J_mol).all()
+    assert (table.dH_hdi03_kJ_mol < table.dH_hdi97_kJ_mol).all()
+    assert table.dH_hdi03_kJ_mol.notna().all()
+    assert (table.hdi03 < table.K).all()
+    assert (table.hdi97 > table.K).all()
+    assert (table.se > 0).all()
+    assert any("well bootstrap" in m.text for m in result.messages)
+    assert any("94% bootstrap interval" in m.text for m in result.messages)
+    assert table.K.between(7.0, 9.5).all()
+    mean_result = run_vanthoff_global(
+        ef,
+        DATA / "NTT-G10_note.csv",
+        tmp_path / "mean",
+        buffer=True,
+        n_boot=60,
+        strata="column",
+        average_repeats=True,
+    )
+    assert (mean_result.table.n == 8).all()
+    assert mean_result.table.K.between(7.0, 9.5).all()
+    assert any("well bootstrap" in m.text for m in mean_result.messages)
+
+
+@pytest.mark.slow
+def test_residual_plots_are_opt_in(tmp_path: Path) -> None:
+    """The residual figure is written on request and only then."""
+    ef = EnspireFile(DATA / "G10.csv")
+    run_global(
+        ef,
+        DATA / "NTT-G10_note.csv",
+        tmp_path / "off",
+        buffer=True,
+        residual_plots=False,
+    )
+    assert not list((tmp_path / "off").glob("*_residuals.pdf"))
+
+    run_global(
+        ef,
+        DATA / "NTT-G10_note.csv",
+        tmp_path / "on",
+        buffer=True,
+        residual_plots=True,
+    )
+    written = sorted(p.name for p in (tmp_path / "on").glob("*_residuals.pdf"))
+    assert len(written) == 2
+    assert all(p.endswith("_residuals.pdf") for p in written)
+
+
+def test_wells_by_key_uses_the_wells_the_spectra_hold() -> None:
+    """A note that names more wells than the export holds must not leak into strata.
+
+    The run crashes with ``IndexError`` when the stratum array is longer than the
+    spectra, and it does so on the three verification plates whose notes list 32
+    wells while the parser keeps 24 (blank plate rows are dropped).
+    """
+    note = pd.DataFrame({
+        "Name": ["NTT"] * 8,
+        "Temp": [20.0] * 8,
+        "Well": [f"A{i:02d}" for i in range(1, 9)],
+        "pH": np.linspace(5.0, 9.0, 8),
+    })
+    spectra = {"exc": (LAM, np.ones((LAM.size, 5)))}
+    fit = fit_spectra_global(
+        np.linspace(5.0, 9.0, 5),
+        {"exc": (LAM, np.tile(LAM, (5, 1)).T)},
+        jackknife=False,
+    )
+    kept_wells = ("A01", "A02", "A03", "A05", "A08")
+    panel = FitPanel(
+        file_key="k",
+        spectra=spectra,
+        x=np.linspace(5.0, 9.0, 5),
+        fit=fit,
+        title="NTT at 20.0",
+        iso_nm=None,
+        peaks=None,
+        wells=kept_wells,
+    )
+    assert vg_module._wells_by_key(note, [("NTT 20.0", panel)]) == {  # ruff: ignore[private-member-access]
+        "NTT 20.0": list(kept_wells),
+    }
+
+    # a panel built without wells keeps the older note-based behaviour
+    bare = FitPanel(
+        file_key="k",
+        spectra=spectra,
+        x=np.linspace(5.0, 9.0, 5),
+        fit=fit,
+        title="NTT at 20.0",
+        iso_nm=None,
+        peaks=None,
+    )
+    assert vg_module._wells_by_key(note, [("NTT 20.0", bare)]) == {  # ruff: ignore[private-member-access]
+        "NTT 20.0": note.Well.tolist(),
+    }
+
+
+def test_bootstrap_strata_length_is_checked() -> None:
+    """An unaligned stratum array is refused instead of indexing past the spectra."""
+    groups = _vanthoff_groups()
+    long = [str(i % 8 + 1).zfill(2) for i in range(X_PH.size + 4)]
+    with pytest.raises(ValueError, match="labels for"):
+        fit_spectra_vanthoff_global_boot(
+            groups, n_boot=5, seed=0, strata={"20.0": long, "37.0": long}
+        )
 
 
 def test_too_few_wells() -> None:
@@ -713,6 +956,20 @@ def test_inspect_text_is_returned_and_the_fit_writes_nothing(
     assert not sorted(tmp_path.glob("*_species.pdf"))
 
 
+def test_global_temperature_panels_combine_rows_for_one_sample(tmp_path: Path) -> None:
+    """A sample's temperatures share one figure with a row for each fit."""
+    eff = EnspireFile(DATA / "G10.csv")
+    note = Note(DATA / "NTT-G10_note.csv").note
+    run = fit_titrations_spectral(eff, note, buffer=True)
+    out = plot_global_temperature_panels(
+        tmp_path / "NTT-G10_panels.pdf",
+        list(run.panels.values()),
+    )
+
+    assert out.exists()
+    assert out.stat().st_size > 1000
+
+
 def test_bounded_two_state_solve_matches_scipy_nnls() -> None:
     """The closed-form bound is the same solution scipy's NNLS finds.
 
@@ -1084,3 +1341,67 @@ def test_posterior_predictive_check_reports_scale_and_structure() -> None:
     assert lag.p_two_sided < 0.05
     rms = table[table.stat == "rms"].iloc[0]
     assert rms.rep_lo <= rms.observed <= rms.rep_hi, "the noise scale is about right"
+
+
+@pytest.mark.slow
+def test_posterior_residual_diagnostics_reads_a_bayes_trace() -> None:
+    """`rms_std` is 1 when the residual matches the noise; `sv_ratio` is structure.
+
+    The helper rebuilds the mean at the posterior median, so it can be run on a
+    saved trace. On synthetic two-state data whose noise is exactly the model's
+    (iid, sd = sigma) the standardized residual RMS must be 1 and the rank ratio
+    small; a coherent third component added on top must raise the ratio without
+    moving the RMS much.
+    """
+    import numpy as np  # ruff: ignore[import-outside-top-level]
+
+    from clophfit.fitting.spectral import (  # ruff: ignore[import-outside-top-level]
+        fit_spectra_global_bayes,
+        posterior_residual_diagnostics,
+    )
+
+    rng = np.random.default_rng(12)
+    n_wells, n_lam = 8, 60
+    lam = np.arange(n_lam, dtype=np.float64)
+    e0 = np.exp(-((lam - 30.0) ** 2) / 200.0) + 0.2
+    e1 = np.exp(-((lam - 42.0) ** 2) / 200.0) + 0.4
+    x = np.linspace(6.0, 8.8, n_wells)
+    frac = 1.0 / (1.0 + 10.0 ** (7.6 - x))
+    loading = rng.lognormal(-0.5 * 0.04**2, 0.04, n_wells)
+    clean = loading * (e0[:, None] * (1 - frac) + e1[:, None] * frac)
+    noise = rng.normal(0.0, 0.004, (n_lam, n_wells))
+    trace = fit_spectra_global_bayes(
+        x,
+        {"exc": (lam, clean + noise)},
+        x_sigma=0.05,
+        is_ph=True,
+        seed=0,
+        draws=400,
+        chains=2,
+        cores=1,
+    )
+    diag = posterior_residual_diagnostics(
+        trace, {"exc": (lam, clean + noise)}, is_ph=True
+    )
+    assert 0.5 < diag["exc"]["rms_std"] < 2.0, diag
+    clean_ratio = diag["exc"]["sv_ratio"]
+
+    # one coherent, small component: the rank ratio must rise
+    bump = (0.02 * np.exp(-((lam - 50.0) ** 2) / 30.0))[:, None] * np.ones(n_wells)
+    trace2 = fit_spectra_global_bayes(
+        x,
+        {"exc": (lam, clean + noise + bump)},
+        x_sigma=0.05,
+        is_ph=True,
+        seed=0,
+        draws=400,
+        chains=2,
+        cores=1,
+    )
+    diag2 = posterior_residual_diagnostics(
+        trace2, {"exc": (lam, clean + noise + bump)}, is_ph=True
+    )
+    assert diag2["exc"]["sv_ratio"] > clean_ratio, (
+        clean_ratio,
+        diag2["exc"]["sv_ratio"],
+    )

@@ -576,7 +576,7 @@ class Note:
                 for t in self._note["Temp"]
             ]
         if isinstance(isosbestic, str) and isosbestic == "auto-scale":
-            from clophfit.prenspire.spectral import isosbestic_by_group  # ruff: ignore[import-outside-top-level]
+            from clophfit.prenspire.spectral_run import isosbestic_by_group  # ruff: ignore[import-outside-top-level]
 
             lam_map = isosbestic_by_group(ef, self._note)
         else:
@@ -662,7 +662,7 @@ def _normalise_titration_isosbestic(
         The same frames, normalised. Unchanged when ``"auto"`` finds no crossing,
         which is what a chloride titration returns.
     """
-    from clophfit.prenspire.spectral import (  # ruff: ignore[import-outside-top-level]
+    from clophfit.prenspire.spectral_run import (  # ruff: ignore[import-outside-top-level]
         EXCITATION_SCAN_NAMES,
         isosbestic_scale,
         plate_isosbestic,

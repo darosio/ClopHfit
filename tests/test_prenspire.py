@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from clophfit.prenspire import EnspireFile, Note
-from clophfit.prenspire.spectral import (
+from clophfit.prenspire.spectral_run import (
     consensus_isosbestic,
     isosbestic_point,
     isosbestic_scale,

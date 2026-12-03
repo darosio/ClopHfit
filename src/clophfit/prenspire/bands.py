@@ -40,6 +40,11 @@ from clophfit.fitting.core import fit_binding_glob, weight_multi_ds_titration
 from clophfit.fitting.data_structures import DataArray, Dataset
 from clophfit.fitting.errors import InsufficientDataError
 from clophfit.fitting.models import binding_1site
+from clophfit.prenspire.plot_style import (
+    cl_colors,
+    ligand_grid,
+    style_ligand_axis,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -123,7 +128,7 @@ _MIN_ROW_POINTS = 5
 _MIN_RANK_POINTS = 4
 _MIN_DISTINCT = 3
 # where a zero-concentration point is drawn on a log axis
-ZERO_AT = 0.7
+ZERO_AT = 0.5
 
 
 class Readout(NamedTuple):
@@ -243,6 +248,13 @@ def band_values(ef: EnspireFile, readout: Readout, wells: Sequence[str]) -> pd.S
     meas = ef.measurements[readout.label]
     lam = np.asarray(meas["lambda"], dtype=float)
     sel = (lam >= readout.lo) & (lam <= readout.hi)
+    if not np.any(sel):
+        # This export does not cover the window at all: an EnSpire plate can be
+        # read over a shorter range than the band expects. Say NaN rather than
+        # averaging an empty slice, which warns and returns NaN anyway; an
+        # all-NaN band then drops out of the screen instead of reaching a fit
+        # with no points.
+        return pd.Series({w: float("nan") for w in wells})
     return pd.Series({
         w: float(np.mean(np.asarray(meas[w], dtype=float)[sel])) for w in wells
     })
@@ -437,7 +449,7 @@ def isosbestic_readout_scale(  # ruff: ignore[too-many-arguments]
     dividing the well by its signal where the two species cross: the ratio
     removes how much protein the well holds and how brightly it is measured,
     and keeps the fraction. This is the band-level counterpart of
-    :func:`~clophfit.prenspire.spectral.sample_spectra`'s ``isosbestic``.
+    :func:`~clophfit.prenspire.spectral_run.sample_spectra`'s ``isosbestic``.
 
     Parameters
     ----------
@@ -464,7 +476,7 @@ def isosbestic_readout_scale(  # ruff: ignore[too-many-arguments]
         The crossing used and the scale per well, or ``(None, None)`` when
         ``"auto"`` finds none - which is what a chloride titration returns.
     """
-    from clophfit.prenspire.spectral import (  # ruff: ignore[import-outside-top-level]
+    from clophfit.prenspire.spectral_run import (  # ruff: ignore[import-outside-top-level]
         EXCITATION_SCAN_NAMES,
         isosbestic_scale,
         plate_isosbestic,
@@ -614,7 +626,7 @@ def _resolve_isosbestic(
         caller should put a sample's temperatures on one amplitude scale.
     """
     if isinstance(isosbestic, str) and isosbestic == "auto-scale":
-        from clophfit.prenspire.spectral import (  # ruff: ignore[import-outside-top-level]
+        from clophfit.prenspire.spectral_run import (  # ruff: ignore[import-outside-top-level]
             isosbestic_by_group,
         )
 
@@ -978,6 +990,10 @@ def fit_bands_bayes(  # ruff: ignore[too-many-arguments]
         the sampler produced nothing.
     """
     weight_multi_ds_titration(ds)
+    # "pymc" on purpose, against the package default of NUTS_SAMPLER: this
+    # band-level fit is small and nearly deterministic-x, where built-in NUTS
+    # is marginally faster and nutpie's mass adaptation buys nothing. The
+    # whole-spectrum and van't Hoff fitters do need it (see NUTS_SAMPLER).
     sampler = SamplerConfig(
         n_samples=draws,
         n_tune=draws // 2,
@@ -1043,10 +1059,20 @@ def plot_sample(ax: Axes, sample: Sample, title: str) -> None:
     if is_ph:
         grid = np.linspace(xs.min() - 0.3, xs.max() + 0.3, 200)
     else:
-        grid = np.logspace(np.log10(ZERO_AT), np.log10(max(xs.max(), 1.0) * 1.5), 200)
+        grid = ligand_grid(xs)
     for (name, (x, y)), color in zip(data.items(), _COLORS, strict=False):
         px = x if is_ph else np.where(x == 0, ZERO_AT, x)
-        ax.scatter(px, y, s=18, color=color, lw=0, zorder=3, label=name)
+        point_colors = color if is_ph else cl_colors(x)
+        ax.scatter(
+            px,
+            y,
+            s=24,
+            color=point_colors,
+            edgecolor=color,
+            linewidth=0.6,
+            zorder=3,
+            label=name,
+        )
         s0, s1 = fit.plateaus[name]
         gx = grid if is_ph else np.where(grid <= ZERO_AT, 0.0, grid)
         ax.plot(
@@ -1069,7 +1095,7 @@ def plot_sample(ax: Axes, sample: Sample, title: str) -> None:
                 zorder=4,
             )
     if not is_ph:
-        ax.set_xscale("log")
+        style_ligand_axis(ax)
     ax.set_xlabel("pH" if is_ph else f"[Cl$^-$] (mM), 0 drawn at {ZERO_AT}")
     ax.set_ylabel("relative band value")
     label = "pK$_\\mathrm{a}$" if is_ph else "$K_\\mathrm{d}$"

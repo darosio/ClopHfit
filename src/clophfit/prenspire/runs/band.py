@@ -5,17 +5,22 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import matplotlib.pyplot as plt
+import numpy as np
 
 from clophfit.prenspire import (
     EnspireFile,
     Note,
     bands as bands_module,
 )
+from clophfit.prenspire.plot_style import cl_colors
 from clophfit.prenspire.provenance import write_provenance
+from clophfit.prenspire.spectral_run import sample_spectra, scan_name
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from pathlib import Path
+
+    import pandas as pd
 
 
 from clophfit.prenspire.runs.common import EnspireMessage, EnspireRunResult
@@ -31,6 +36,96 @@ class BandSummary(NamedTuple):
     hi: Any
     n: Any
     dropped: Any
+
+
+def _plot_band_panels(  # ruff: ignore[too-many-arguments]
+    ef: EnspireFile,
+    note: pd.DataFrame,
+    samples: Mapping[str, bands_module.Sample],
+    path: Path,
+    *,
+    buffer: bool,
+    isosbestic: float | str | None,
+) -> None:
+    """Pair each band's titration fit with the spectra and windows it used."""
+    groups: list[
+        tuple[
+            str,
+            bands_module.Sample,
+            dict[str, tuple[np.ndarray, np.ndarray]],
+            dict[str, list[Any]],
+        ]
+    ] = []
+    for title, sample in samples.items():
+        name, temp = title.rsplit(" ", 1)
+        x = next(iter(sample.data.values()))[0]
+        plate = note[np.isclose(note["Temp"].astype(float), float(temp))]
+        buffer_wells = (
+            plate[plate["Name"] == "buffer"]["Well"].astype(str).tolist()
+            if buffer
+            else []
+        )
+        spectra, _wells, _used_x, _peaks = sample_spectra(
+            ef,
+            sample.wells,
+            x,
+            temp,
+            is_ph=sample.is_ph,
+            buffer_wells=buffer_wells,
+            bands=tuple(sample.data),
+            isosbestic=isosbestic,
+        )
+        readouts = bands_module.classify(ef, temp, is_ph=sample.is_ph)
+        windows: dict[str, list[Any]] = {}
+        for readout in readouts:
+            if readout.name in sample.data:
+                key = scan_name(ef, readout.label)
+                windows.setdefault(key, []).append(readout)
+        groups.append((f"{name} at {temp} °C", sample, spectra, windows))
+
+    max_scans = max((len(row[2]) for row in groups), default=0)
+    fig, axes = plt.subplots(
+        len(groups),
+        max_scans + 1,
+        figsize=(4.2 * max_scans + 5.2, 3.8 * len(groups)),
+        squeeze=False,
+        constrained_layout=True,
+    )
+    for row, (title, sample, spectra, windows) in enumerate(groups):
+        x = next(iter(sample.data.values()))[0]
+        colors = cl_colors(x) if not sample.is_ph else ("#4c72b0",) * len(x)
+        for col, (scan, (lam, values)) in enumerate(spectra.items()):
+            ax = axes[row, col]
+            for i in range(values.shape[1]):
+                ax.plot(lam, values[:, i], color=colors[i], alpha=0.22, lw=0.8)
+            for level in np.unique(x):
+                idx = x == level
+                ax.plot(
+                    lam,
+                    np.mean(values[:, idx], axis=1),
+                    color=colors[int(np.flatnonzero(x == level)[0])],
+                    lw=1.4,
+                    label=f"{level:g}" if not sample.is_ph else None,
+                )
+            for readout in windows.get(scan, []):
+                ax.axvspan(readout.lo, readout.hi, color="#666666", alpha=0.14)
+                ax.text(
+                    (readout.lo + readout.hi) / 2,
+                    0.97,
+                    readout.name,
+                    transform=ax.get_xaxis_transform(),
+                    ha="center",
+                    va="top",
+                    fontsize=7,
+                )
+            ax.set_title(f"{title}: {scan}", loc="left", fontsize=9)
+            ax.set_xlabel("wavelength (nm)")
+            ax.set_ylabel("relative signal")
+        if not sample.is_ph:
+            axes[row, 0].legend(title="Cl (mM)", fontsize=6.5, ncol=2)
+        bands_module.plot_sample(axes[row, max_scans], sample, title)
+    fig.savefig(path, bbox_inches="tight")
+    plt.close(fig)
 
 
 def _band_line(r: BandSummary) -> str:
@@ -75,7 +170,7 @@ def run_bands(  # ruff: ignore[too-many-arguments]
     isosbestic : float | str | None
         Normalise every well by its signal at the isosbestic point before
         fitting: a wavelength [nm], ``"auto"`` to locate it per group, or
-        ``None`` (see :func:`~clophfit.prenspire.spectral.plate_isosbestic`).
+        ``None`` (see :func:`~clophfit.prenspire.spectral_run.plate_isosbestic`).
 
     provenance : Mapping[str, object] | None
         The options this run was asked for, written beside the tables as JSON
@@ -102,17 +197,14 @@ def run_bands(  # ruff: ignore[too-many-arguments]
     if not fits.screened.empty:
         fits.screened.to_csv(out_dir / f"{stem}_screened.csv", index=False)
     if fits.samples:
-        fig, axes = plt.subplots(
-            1,
-            len(fits.samples),
-            figsize=(5.4 * len(fits.samples), 4.3),
-            constrained_layout=True,
-            squeeze=False,
+        _plot_band_panels(
+            ef,
+            note.note,
+            fits.samples,
+            out_dir / f"{stem}_bands.pdf",
+            buffer=buffer,
+            isosbestic=isosbestic,
         )
-        for ax, (title, sample) in zip(axes[0], fits.samples.items(), strict=True):
-            bands_module.plot_sample(ax, sample, title)
-        fig.savefig(out_dir / f"{stem}_bands.pdf", bbox_inches="tight")
-        plt.close(fig)
     json_path = write_provenance(
         out_dir / f"{stem}_K.json",
         inputs={"data": str(ef.file), "note": str(note_fp)},

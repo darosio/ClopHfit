@@ -8,9 +8,12 @@ from clophfit.prenspire import (
     EnspireFile,
     Note,
 )
-from clophfit.prenspire.figures import plot_global_panels
+from clophfit.prenspire.figures import (
+    plot_global_temperature_panels,
+    plot_residual_panels,
+)
 from clophfit.prenspire.provenance import write_provenance
-from clophfit.prenspire.spectral import fit_titrations_spectral
+from clophfit.prenspire.spectral_run import fit_titrations_spectral
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -51,6 +54,7 @@ def run_global(  # ruff: ignore[too-many-arguments]
     strata: str = "none",
     qc: float | None = None,
     inspect: bool = False,
+    residual_plots: bool = False,
     provenance: Mapping[str, object] | None = None,
 ) -> EnspireRunResult[GlobalSummary]:
     """Fit a note's titrations from whole spectra and write the table and its panel figures.
@@ -67,7 +71,7 @@ def run_global(  # ruff: ignore[too-many-arguments]
         Subtract the buffer well of the same plate column.
     scans : tuple[str, ...]
         Band names whose scans enter whole; empty means the excitation scan
-        only (the measured optimum; see :mod:`clophfit.prenspire.spectral`).
+        only (the measured optimum; see :mod:`clophfit.prenspire.spectral_run`).
     screen : float | None
         Family-wise level of the well screen (e.g. ``0.05``): wells whose
         standardized whole-spectrum residual is beyond the chi-square cutoff are
@@ -77,7 +81,7 @@ def run_global(  # ruff: ignore[too-many-arguments]
     isosbestic : float | str | None
         Normalise every well by its signal at the isosbestic point before
         fitting: a wavelength [nm], ``"auto"`` to locate it per group, or
-        ``None`` (see :func:`~clophfit.prenspire.spectral.plate_isosbestic`).
+        ``None`` (see :func:`~clophfit.prenspire.spectral_run.plate_isosbestic`).
     iso_band : float
         Full width [nm] of the window averaged at the isosbestic crossing to form
         the per-well reference (a mean, never a sum); ``0`` uses the exact
@@ -98,7 +102,7 @@ def run_global(  # ruff: ignore[too-many-arguments]
         spans the titration axis; ``"none"`` resamples from one pool.
     qc : float | None
         Robust cut of the per-scan screen, run before the fit (see
-        :func:`~clophfit.prenspire.spectral.scan_outliers`); ``None`` fits every
+        :func:`~clophfit.prenspire.spectral_run.scan_outliers`); ``None`` fits every
         well.
     inspect : bool
         Also write ``<stem>_global_inspect.txt`` - a per-(sample, temperature)
@@ -106,6 +110,12 @@ def run_global(  # ruff: ignore[too-many-arguments]
         species peaks and residual RMS, the 2-state residual sv, and every
         well's basic fraction and amplitude. The panel figure and the
         ``--global-qc`` output are unchanged.
+    residual_plots : bool
+        Also write ``<stem>_<sample>_residuals.pdf``: per scan, the standardized
+        residual over wavelength and well, its distribution against a normal, and
+        its normal quantile plot. Descriptive only - the wavelengths of one
+        spectrum are correlated, so the panels say how far the residuals are from
+        normal, not that a test on them would be valid.
     provenance : Mapping[str, object] | None
         The options this run was asked for, written beside the table as
         ``<stem>_K_global.json`` together with the library version and the input
@@ -150,16 +160,25 @@ def run_global(  # ruff: ignore[too-many-arguments]
         inspect=inspect,
     )
     table = run.table
+    panels_by_sample: dict[str, list[Any]] = {}
     for panel in run.panels.values():
-        plot_global_panels(
-            out_dir / f"{stem_guess}_{panel.file_key}_panels.pdf",
-            panel.spectra,
-            panel.x,
-            panel.fit,
-            title=panel.title,
-            iso_nm=panel.iso_nm,
-            peaks=panel.peaks,
+        sample = panel.title.rsplit(" at ", 1)[0]
+        panels_by_sample.setdefault(sample, []).append(panel)
+    for sample, panels in sorted(panels_by_sample.items()):
+        panels.sort(key=lambda panel: panel.title.rsplit(" at ", 1)[-1])
+        plot_global_temperature_panels(
+            out_dir / f"{stem_guess}_{sample}_panels.pdf", panels
         )
+        if residual_plots:
+            for panel in panels:
+                plot_residual_panels(
+                    out_dir / f"{stem_guess}_{panel.file_key}_residuals.pdf",
+                    panel.spectra,
+                    panel.fit,
+                    panel.wells or (),
+                    panel.x,
+                    title=panel.title,
+                )
     if inspect:
         insp_fp = out_dir / f"{stem_guess}_global_inspect.txt"
         insp_fp.write_text(run.inspect_text)

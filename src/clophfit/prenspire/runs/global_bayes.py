@@ -18,7 +18,7 @@ from clophfit.prenspire import (
 )
 from clophfit.prenspire.figures import BayesPanelGroup, plot_global_bayes_panels
 from clophfit.prenspire.provenance import write_provenance
-from clophfit.prenspire.spectral import (
+from clophfit.prenspire.spectral_run import (
     model_outliers,
     plate_isosbestic,
     sample_spectra,
@@ -28,13 +28,17 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
+    from clophfit.clophfit_types import ArrayF
+
 
 from clophfit.prenspire.runs.bayes_common import (
     lam_for,
+    missing_x_sigma_message,
     posterior_columns,
     posterior_screen,
     resolve_x_sigma,
     shared_isosbestic,
+    x_sigma_per_well,
 )
 from clophfit.prenspire.runs.common import (
     EnspireMessage,
@@ -124,7 +128,7 @@ def _plot_global_bayes(
     """Write the whole-spectrum Bayesian figure: data, two fractions, latent axis.
 
     A thin adapter: the panels live in
-    :func:`clophfit.prenspire.spectral.plot_global_bayes_panels`, so the figure
+    :func:`clophfit.prenspire.spectral_run.plot_global_bayes_panels`, so the figure
     and the fit cannot drift apart about which wells, scans or peaks were used.
     """
     groups = [
@@ -167,6 +171,8 @@ def run_global_bayes(  # ruff: ignore[too-many-arguments, too-many-statements]
     x_groups: str = "column",
     provenance: Mapping[str, object] | None = None,
     ppc: bool = False,
+    x_sigma_model: str = "constant",
+    residual_plots: bool = False,
 ) -> EnspireRunResult[NamedTuple]:
     """Shared whole-spectrum Bayesian pipeline behind the two fitters.
 
@@ -255,14 +261,46 @@ def run_global_bayes(  # ruff: ignore[too-many-arguments, too-many-statements]
         # create_x_true_pooled refuses them (32 groups for 24 wells on a two
         # temperature note)
         groups = well_groups(wells) if x_groups == "column" else None
-        sigma = resolve_x_sigma(x_sigma, is_ph, one, str(name), str(temp), messages)
+        sigma = resolve_x_sigma(
+            x_sigma,
+            is_ph,
+            one,
+            str(name),
+            str(temp),
+            messages,
+            x_sigma_model=x_sigma_model,
+        )
         if sigma is None:
-            msg = f"--method {suffix.removeprefix('global_').replace('_', '-')} requires a pH titration and resolvable x-sigma"
+            raise EnspireRunError(
+                missing_x_sigma_message(
+                    suffix.removeprefix("global_").replace("_", "-"),
+                    x_sigma,
+                    is_ph,
+                    name,
+                    temp,
+                )
+            )
+        sigma_wells_raw = x_sigma_per_well(x, sigma, model=x_sigma_model)
+        # a constant model returns the scalar itself; only a per-well array may
+        # reach the axis helper, which requires a vector matching the wells
+        sigma_wells: ArrayF | None = (
+            None
+            if isinstance(sigma_wells_raw, float)
+            else np.asarray(sigma_wells_raw, dtype=np.float64)
+        )
+        if acid_state and not is_ph:
+            # the fitter raises ValueError, which escapes the CLI as a traceback;
+            # the acid state is a pH-only model, so say so per sample instead
+            msg = (
+                f"--acid-state is defined for pH titrations only, but {name} at "
+                f"{temp} is a ligand titration; re-run without --acid-state"
+            )
             raise EnspireRunError(msg)
         trace = fitter(
             x,
             spectra,
             x_sigma=sigma,
+            x_sigma_wells=sigma_wells,
             is_ph=is_ph,
             seed=seed,
             draws=draws,
@@ -340,6 +378,30 @@ def run_global_bayes(  # ruff: ignore[too-many-arguments, too-many-statements]
     )
     pd.DataFrame(x_rows).to_csv(out_dir / f"{stem}_x_{suffix}.csv", index=False)
     _plot_global_bayes(figdata, out_dir / f"{stem}_{suffix}.pdf")
+    if residual_plots:
+        from clophfit.prenspire.figures import (  # ruff: ignore[import-outside-top-level]
+            plot_posterior_residuals,
+        )
+
+        for (
+            sample,
+            temp,
+            is_ph,
+            res_wells,
+            _x,
+            res_spectra,
+            res_trace,
+            _peaks,
+        ) in figdata:
+            plot_posterior_residuals(
+                out_dir
+                / f"{stem}_{sample}_{str(temp).replace('.', 'p')}_residuals.pdf",
+                title=f"{sample} at {temp}",
+                spectra=res_spectra,
+                wells=res_wells,
+                trace=res_trace,
+                is_ph=bool(is_ph),
+            )
     if ppc:
         _write_ppc(figdata, out_dir, stem, suffix, messages)
     return EnspireRunResult(

@@ -31,6 +31,15 @@ from clophfit.prenspire.runs.bayes_band import plot_bayes
 tpath = Path(__file__).parent
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("em278:350", "em278:350"), ("em420:650", "em420:650")],
+)
+def test_parse_isosbestic_reference_scan(value: str, expected: str) -> None:
+    """An explicit emission scan selects the source for a fixed reference."""
+    assert cli_module._parse_isosbestic(value) == expected  # ruff: ignore[private-member-access]
+
+
 @pytest.fixture(name="runner")
 def runner_setup() -> CliRunner:
     """Fixture for invoking command-line interfaces."""
@@ -228,7 +237,7 @@ def test_prenspire_all(tmp_path: Path, runner: CliRunner) -> None:
 
 
 def test_prenspire_vanthoff(tmp_path: Path, runner: CliRunner) -> None:
-    """``--method vanthoff`` joins the temperatures into one thermodynamic fit."""
+    """``--method vanthoff-band`` joins the temperatures in band space."""
     data = tpath / "EnSpire"
     out = tmp_path / "E"
     out.mkdir()
@@ -239,14 +248,86 @@ def test_prenspire_vanthoff(tmp_path: Path, runner: CliRunner) -> None:
         str(data / "G10.csv"),
         str(data / "NTT-G10_note.csv"),
     ]
-    result = runner.invoke(ppr, [*args, "--method", "vanthoff"])
+    result = runner.invoke(ppr, [*args, "--method", "vanthoff-band"])
     assert result.exit_code == 0, result.output
     table = pd.read_csv(out / "NTT-G10_K_vanthoff.csv")
-    assert set(table.temp.astype(str)) == {"20", "37"}
+    assert set(table.temp.astype(float)) == {20.0, 37.0}
     assert table.K.between(7.0, 9.5).all()
     assert (table.se > 0).all()
     assert (table.se < 0.5).all()
     assert table.dH_J_mol.notna().all()
+    pdf = out / "NTT-G10_K_vanthoff.pdf"
+    assert len(re.findall(rb"/Type\s*/Page\b", pdf.read_bytes())) == 1
+    assert not list(out.glob("*_vanthoff_spectra_panels.pdf"))
+
+
+def test_prenspire_vanthoff_global(tmp_path: Path, runner: CliRunner) -> None:
+    """The raw-spectrum van't Hoff fit writes one joint result across temperatures."""
+    data = tpath / "EnSpire"
+    out = tmp_path / "E"
+    out.mkdir()
+    args = [
+        "--out",
+        str(out),
+        "enspire",
+        str(data / "G10.csv"),
+        str(data / "NTT-G10_note.csv"),
+        "--method",
+        "vanthoff-global",
+    ]
+    result = runner.invoke(ppr, args)
+    assert result.exit_code == 0, result.output
+    table = pd.read_csv(out / "NTT-G10_K_vanthoff_global.csv")
+    assert set(table.temp.astype(float)) == {20.0, 37.0}
+    assert table.K.between(7.0, 9.5).all()
+    assert table.dH_J_mol.notna().all()
+    assert table.dH_kJ_mol.notna().all()
+    panels = list(out.glob("*_vanthoff_global_panels.pdf"))
+    assert len(panels) == 1
+    assert panels[0].stat().st_size > 1000
+    assert not list(out.glob("*_vanthoff_global_thermo.pdf"))
+
+
+def test_prenspire_vanthoff_global_bayes(tmp_path: Path, runner: CliRunner) -> None:
+    """The raw-spectrum Bayesian van't Hoff fit samples a joint temperature model."""
+    data = tpath / "EnSpire"
+    out = tmp_path / "E"
+    out.mkdir()
+    result = runner.invoke(
+        ppr,
+        [
+            "--out",
+            str(out),
+            "enspire",
+            str(data / "G10.csv"),
+            str(data / "NTT-G10_note.csv"),
+            "--method",
+            "vanthoff-global-bayes",
+            "--x-sigma",
+            "auto",
+            "--draws",
+            "120",
+            "--chains",
+            "2",
+            "--cores",
+            "1",
+            "--seed",
+            "5",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    table = pd.read_csv(out / "NTT-G10_K_vanthoff_global_bayes.csv")
+    assert set(table.temp.astype(float)) == {20.0, 37.0}
+    assert table.K.between(7.0, 9.5).all()
+    assert (table.hdi03 < table.K).all()
+    assert (table.hdi97 > table.K).all()
+    assert table.dH_J_mol.notna().all()
+    assert table.dH_kJ_mol.notna().all()
+    assert list(out.glob("*_vanthoff_global_bayes.nc"))
+    panels = list(out.glob("*_vanthoff_global_bayes_panels.pdf"))
+    assert len(panels) == 1
+    assert panels[0].stat().st_size > 1000
+    assert not list(out.glob("*_vanthoff_global_bayes_thermo.pdf"))
 
 
 def test_prenspire_vanthoff_bayes(tmp_path: Path, runner: CliRunner) -> None:
@@ -288,6 +369,9 @@ def test_prenspire_vanthoff_bayes(tmp_path: Path, runner: CliRunner) -> None:
     assert (table.hdi03 < table.K).all()
     assert (table.hdi97 > table.K).all()
     assert table.dH_J_mol.notna().all()
+    pdf = out / "NTT-G10_K_vanthoff_bayes.pdf"
+    assert len(re.findall(rb"/Type\s*/Page\b", pdf.read_bytes())) == 1
+    assert not list(out.glob("*_vanthoff_spectra_panels.pdf"))
     assert (table.x_sigma > 0).all()
     # one trace per sample, and the latent-axis table of the --x-sigma run
     assert list(out.glob("*_vanthoff_bayes.nc"))
@@ -328,7 +412,7 @@ def test_prenspire_vanthoff_fits_a_chloride_note_on_its_own_axis(
             str(data / "G10.csv"),
             str(note_fp),
             "--method",
-            "vanthoff",
+            "vanthoff-band",
         ],
     )
     assert result.exit_code == 0, result.output
@@ -351,10 +435,67 @@ def test_prenspire_global_scans(tmp_path: Path, runner: CliRunner) -> None:
     args = ["--out", str(out), "enspire", str(data / "G10.csv"), str(note)]
     result = runner.invoke(
         ppr,
-        [*args, "--method", "global", "--scan", "exc_anionic", "--scan", "em_exc420"],
+        [*args, "--method", "global", "--scan", "exc", "--scan", "em420"],
     )
     assert result.exit_code == 0, result.output
-    assert (out / "NTT-G10_K_global.csv").exists()
+    table = pd.read_csv(out / "NTT-G10_K_global.csv")
+    assert table.scans.eq("excitation;emission 420").all()
+
+
+def test_prenspire_emission_only_auto_uses_excitation_isosbestic(
+    tmp_path: Path, runner: CliRunner
+) -> None:
+    """An emission-only fit uses the excitation scan as its normalization reference."""
+    data = tpath / "EnSpire"
+    lines = (data / "NTT-G10_note.csv").read_text().splitlines()
+    note = tmp_path / "NTT-G10_note.csv"
+    note.write_text("\n".join([lines[0], *(ln for ln in lines[1:] if ",20.0," in ln)]))
+    out = tmp_path / "E"
+    result = runner.invoke(
+        ppr,
+        [
+            "--out",
+            str(out),
+            "enspire",
+            str(data / "G10.csv"),
+            str(note),
+            "--method",
+            "global",
+            "--scan",
+            "em420",
+            "--normalise-isosbestic",
+            "auto",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    table = pd.read_csv(out / "NTT-G10_K_global.csv")
+    assert table.isosbestic_nm.between(450, 500).all()
+    assert table.scans.eq("emission 420").all()
+
+
+def test_prenspire_scan_rejects_readout_band_names(
+    tmp_path: Path, runner: CliRunner
+) -> None:
+    """``--scan`` accepts physical scans, not bands within the excitation scan."""
+    data = tpath / "EnSpire"
+    out = tmp_path / "E"
+    result = runner.invoke(
+        ppr,
+        [
+            "--out",
+            str(out),
+            "enspire",
+            str(data / "G10.csv"),
+            str(data / "NTT-G10_note.csv"),
+            "--method",
+            "global",
+            "--scan",
+            "exc_neutral",
+        ],
+    )
+    assert result.exit_code != 0
+    assert "not one of 'exc', 'em420', 'em278'" in result.output
 
 
 @pytest.mark.slow
@@ -950,9 +1091,9 @@ def test_species_min_bounds_the_species_and_says_so_in_inspect(
         "--method",
         "global",
         "--scan",
-        "exc_anionic",
+        "exc",
         "--scan",
-        "em_exc420",
+        "em420",
         "--species-min",
         "0",
         "--inspect",
@@ -1049,3 +1190,93 @@ def test_dph_buffer_reads_the_ph_per_temperature_not_per_well() -> None:
     fixed = _vanthoff_axis_tie(note, "X", wells, ["20", "37"], "0.25", [])
     assert fixed is not None
     assert np.allclose(fixed["37"][1], [0.25, 0.25])
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "vanthoff-bayes",
+        "band",
+        "svd",
+        "bayes",
+    ],
+)
+def test_residual_plots_is_refused_by_methods_that_do_not_draw_them(
+    tmp_path: Path, runner: CliRunner, method: str
+) -> None:
+    """``--residual-plots`` must fail, not be silently ignored.
+
+    Every whole-spectrum method now writes residual panels; the band-level ones
+    cannot, because they fit one amplitude per band and have no per-wavelength
+    residual to show. The option used to be accepted by every method, so a run
+    that asked for them got nothing and no warning.
+    """
+    data = tpath / "EnSpire"
+    args = [
+        "--out", str(tmp_path), "enspire",
+        str(data / "G10.csv"), str(data / "NTT-G10_note.csv"),
+        "--method", method, "--residual-plots",
+    ]  # fmt: skip
+    if method.startswith("global-bayes"):
+        args += ["--x-sigma", "auto", "--draws", "40", "--chains", "1", "--cores", "1"]
+    result = runner.invoke(ppr, args)
+    assert result.exit_code != 0
+    assert "--residual-plots" in result.output
+    assert "does not draw them" in result.output
+
+
+@pytest.mark.parametrize("method", ["bayes", "vanthoff-bayes"])
+def test_x_pool_is_refused_by_the_band_level_posters(
+    tmp_path: Path, runner: CliRunner, method: str
+) -> None:
+    """``--x-pool`` must fail where the fitter never receives it.
+
+    Only the whole-spectrum fitters build the pooled latent axis. The band-level
+    ``bayes`` and ``vanthoff-bayes`` fit named bands on their own axis, so the
+    guard used to accept ``--x-pool shared`` and the run then fitted the free
+    axis while the table recorded whatever structure the caller believed in -
+    the same silent-ignore failure the other options are refused for.
+    """
+    data = tpath / "EnSpire"
+    args = [
+        "--out", str(tmp_path), "enspire",
+        str(data / "G10.csv"), str(data / "NTT-G10_note.csv"),
+        "--method", method, "--x-pool", "shared", "--x-sigma", "auto",
+        "--draws", "40", "--chains", "1", "--cores", "1",
+    ]  # fmt: skip
+    result = runner.invoke(ppr, args)
+    assert result.exit_code != 0
+    assert "--x-pool" in result.output
+    assert "would ignore them" in result.output
+
+
+def test_quench_bayes_writes_the_residual_figure(
+    tmp_path: Path, runner: CliRunner
+) -> None:
+    """``--residual-plots`` is honoured by the quench path, not merely accepted.
+
+    The figure is the only place the fit's own diagnostics surface: the ladder
+    against the posterior curve, the per-well protein factors whose spread is
+    ``sigma_protein``, the latent chloride against the supplied ``u_vol``, and
+    the residuals.
+    """
+    data = Path(
+        "/home/dati/arslanbaeva/data/raw/titrations/L8_verification/NTT-A08_0_/Kd"
+    )
+    if not (data / "A08 Cl.csv").exists():
+        pytest.skip("the A08 Cl verification plate is not available")
+    out = tmp_path / "q"
+    out.mkdir()
+    result = runner.invoke(
+        ppr,
+        [
+            "--out", str(out), "enspire",
+            str(data / "A08 Cl.csv"), str(data / "A08 Cl_note.csv"),
+            "--method", "quench-bayes", "--residual-plots",
+            "--draws", "200", "--chains", "2", "--cores", "1",
+        ],
+    )  # fmt: skip
+    assert result.exit_code == 0, result.output
+    figures = list(out.glob("*_residuals.pdf"))
+    assert figures, "the quench path accepted --residual-plots and wrote nothing"
+    assert all(f.stat().st_size > 1000 for f in figures)

@@ -8,6 +8,7 @@ import arviz as az  # type: ignore[import-untyped]
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.backends.backend_pdf import PdfPages
 
 from clophfit.fitting.bayes import column_axis_tie
 from clophfit.fitting.model_validation import trace_diagnostics
@@ -15,8 +16,15 @@ from clophfit.prenspire import (
     EnspireFile,
     Note,
 )
-from clophfit.prenspire.bands import ZERO_AT
+from clophfit.prenspire.bands import DIRECT_BANDS, classify
+from clophfit.prenspire.plot_style import (
+    BAND_COLORS,
+    displayed_cl,
+    ligand_grid,
+    style_ligand_axis,
+)
 from clophfit.prenspire.provenance import write_provenance
+from clophfit.prenspire.spectral_run import scan_spectrum
 from clophfit.prenspire.thermo import (
     ZERO_C,
     fit_vanthoff_model_bayes,
@@ -146,74 +154,198 @@ def _vanthoff_axis_tie(  # ruff: ignore[too-many-arguments, too-many-positional-
     return tie or None
 
 
-def _plot_vanthoff(models: dict[str, VanthoffModel], pdf_path: Path) -> None:
-    """Per sample: the banded curves with the joint model, and the constant vs 1/T."""
-    n = len(models)
-    fig, axes = plt.subplots(
-        n, 2, figsize=(10.8, 4.2 * n), squeeze=False, constrained_layout=True
-    )
-    for row, (sample, info) in enumerate(sorted(models.items())):
-        left, right = axes[row]
-        temps = sorted(info.k_by_temp)
-        ax_labels = vanthoff_axes(info)
-        colmap = {t: plt.get_cmap("tab10")(i / 10) for i, t in enumerate(temps)}
-        for (band, t), (x, y) in sorted(info.curves.items()):
-            if ax_labels.left_log:
-                # a zero concentration has no place on a log axis: it is
-                # drawn at the axis floor, as the band figure does
-                px = np.where(x == 0, ZERO_AT, x)
-                grid = np.logspace(
-                    np.log10(ZERO_AT), np.log10(max(float(np.max(x)), 1.0) * 1.5), 200
-                )
-            else:
-                px = x
-                grid = np.linspace(float(np.min(x)), float(np.max(x)), 200)
-            left.plot(px, y, "o", ms=3.5, color=colmap[t], alpha=0.85)
-            left.plot(
-                grid,
-                vanthoff_curve(info, t, grid, info.plateaus[band, t]),
-                "-",
-                lw=1.1,
-                color=colmap[t],
-            )
-        for t in temps:
-            left.plot([], [], "o", color=colmap[t], label=f"{t} C")
-        left.legend(fontsize=8)
-        left.set_title(f"{sample}: bands and joint model")
-        left.set_xlabel(ax_labels.left_x)
-        left.set_ylabel(ax_labels.left_y)
-        if ax_labels.left_log:
-            left.set_xscale("log")
-        xs = np.array([info.inv[t] * 1000 for t in temps])
-        points = [vanthoff_right_point(info, t) for t in temps]
-        ys = np.array([p[0] for p in points])
-        ses = np.array([p[1] for p in points])
-        right.errorbar(xs, ys, yerr=ses, fmt="o", color="k")
-        line = np.linspace(float(xs.min()), float(xs.max()), 50)
-        right.plot(
-            line,
-            vanthoff_right_line(info, line / 1000),
-            "-k",
-            lw=1,
+def _draw_readout_spectra(  # ruff: ignore[too-many-arguments]
+    axes: Sequence[Any],
+    ef: EnspireFile,
+    note: pd.DataFrame,
+    sample: str,
+    temps: Sequence[str],
+    *,
+    is_ph: bool,
+    buffer: bool,
+    used_bands: set[tuple[str, str]],
+) -> None:
+    """Show measured scans that supply the fitted band averages."""
+    for row, temp in enumerate(temps):
+        group = note[
+            (note["Name"].astype(str) == sample)
+            & (note["Temp"].astype(float).astype(int).astype(str) == temp)
+        ].drop_duplicates("Well")
+        wells = group["Well"].astype(str).tolist()
+        buffer_wells = (
+            note[
+                (note["Name"].astype(str) == "buffer")
+                & (note["Temp"].astype(float).astype(int).astype(str) == temp)
+            ]["Well"]
+            .astype(str)
+            .tolist()
+            if buffer
+            else []
         )
-        for i, t in enumerate(temps):
-            right.annotate(
-                f"{t} C",
-                (xs[i], ys[i]),
-                textcoords="offset points",
-                xytext=(6, -12),
-                fontsize=8,
+        readouts = [
+            r
+            for r in classify(ef, temp, is_ph=is_ph)
+            if r.name in DIRECT_BANDS and (r.name, temp) in used_bands
+        ]
+        for col, band in enumerate(DIRECT_BANDS):
+            ax = axes[row][col]
+            matches = [r for r in readouts if r.name == band]
+            if not matches:
+                ax.set_visible(False)
+                continue
+            readout = matches[0]
+            lam, spectra = scan_spectrum(ef, readout.label, wells, buffer_wells)
+            scale = np.nanmax(np.abs(spectra), axis=0)
+            scale[~np.isfinite(scale) | (scale == 0)] = 1.0
+            spectra /= scale[None, :]
+            for i in range(spectra.shape[1]):
+                ax.plot(
+                    lam,
+                    spectra[:, i],
+                    color="#4c72b0",
+                    lw=0.65,
+                    alpha=0.55,
+                )
+            ax.axvspan(readout.lo, readout.hi, color="0.55", alpha=0.18)
+            ax.text(
+                0.97,
+                0.94,
+                band,
+                transform=ax.transAxes,
+                ha="right",
+                va="top",
+                fontsize=7,
             )
-        right.set_title(f"van't Hoff: dH = {vanthoff_enthalpy(info) / 1000:.1f} kJ/mol")
-        right.set_xlabel("1000 / T  (1/K)")
-        right.set_ylabel(ax_labels.right_y)
-        if ax_labels.right_log:
-            right.set_yscale("log")
-    fig.savefig(pdf_path, bbox_inches="tight")
-    plt.close(fig)
+            scan = "excitation" if band.startswith("exc") else "emission 420"
+            ax.set_title(f"{sample} at {temp}°C: {scan}", fontsize=9)
+            ax.set_xlabel("wavelength (nm)")
+            ax.set_ylabel("relative signal" if col == 0 else "")
+            ax.set_ylim(bottom=0)
 
 
-def run_vanthoff(  # ruff: ignore[too-many-arguments]
+def _plot_vanthoff(  # ruff: ignore[too-many-statements]
+    ef: EnspireFile,
+    note: pd.DataFrame,
+    models: dict[str, VanthoffModel],
+    pdf_path: Path,
+    *,
+    buffer: bool,
+) -> None:
+    """Draw one spectrum/titration row per temperature and the shared van't Hoff fit."""
+    with PdfPages(pdf_path) as pdf:
+        for sample, info in sorted(models.items()):
+            temps = sorted(info.k_by_temp)
+            ax_labels = vanthoff_axes(info)
+            band_colors = BAND_COLORS
+            fig = plt.figure(figsize=(15.5, max(3.8 * len(temps), 5.0)))
+            layout = fig.add_gridspec(
+                len(temps),
+                4,
+                width_ratios=(1.0, 1.0, 1.0, 0.85),
+                hspace=0.5,
+                wspace=0.4,
+            )
+            spectral_axes = [
+                [fig.add_subplot(layout[row, col]) for col in range(2)]
+                for row in range(len(temps))
+            ]
+            titration_axes = [
+                fig.add_subplot(layout[row, 2]) for row in range(len(temps))
+            ]
+            right = fig.add_subplot(layout[:, 3])
+            used_bands = set(info.curves)
+            _draw_readout_spectra(
+                spectral_axes,
+                ef,
+                note,
+                sample,
+                temps,
+                is_ph=info.is_ph,
+                buffer=buffer,
+                used_bands=used_bands,
+            )
+            for row, temp in enumerate(temps):
+                titration = titration_axes[row]
+                for band in DIRECT_BANDS:
+                    curve = info.curves.get((band, temp))
+                    if curve is None:
+                        continue
+                    x, y = curve
+                    if ax_labels.left_log:
+                        px = displayed_cl(x)
+                        fit_grid = ligand_grid(x)
+                    else:
+                        px = x
+                        fit_grid = np.linspace(float(np.min(x)), float(np.max(x)), 200)
+                    color = band_colors[band]
+                    titration.scatter(
+                        px,
+                        y,
+                        s=13,
+                        color=color,
+                        alpha=0.85,
+                        label=band,
+                    )
+                    titration.plot(
+                        fit_grid,
+                        vanthoff_curve(info, temp, fit_grid, info.plateaus[band, temp]),
+                        "-",
+                        lw=1.1,
+                        color=color,
+                    )
+                k, se = info.k_by_temp[temp]
+                label = "pKa" if info.is_ph else "Kd"
+                if info.is_ph:
+                    interval = (k - 1.96 * se, k + 1.96 * se)
+                else:
+                    interval = (
+                        k * np.exp(-1.96 * se / k),
+                        k * np.exp(1.96 * se / k),
+                    )
+                unit = "" if info.is_ph else " mM"
+                titration.set_title(
+                    f"{sample} at {temp}°C: {label} {k:.2f} "
+                    f"[{interval[0]:.2f}, {interval[1]:.2f}]{unit}",
+                    fontsize=9,
+                )
+                titration.set_xlabel(ax_labels.left_x)
+                titration.set_ylabel(ax_labels.left_y)
+                titration.legend(fontsize=7, frameon=False)
+                if ax_labels.left_log:
+                    style_ligand_axis(titration)
+            xs = np.array([info.inv[t] * 1000 for t in temps])
+            points = [vanthoff_right_point(info, t) for t in temps]
+            ys = np.array([p[0] for p in points])
+            ses = np.array([p[1] for p in points])
+            right.errorbar(xs, ys, yerr=ses, fmt="o", color="k")
+            line = np.linspace(float(xs.min()), float(xs.max()), 50)
+            right.plot(
+                line,
+                vanthoff_right_line(info, line / 1000),
+                "-k",
+                lw=1,
+            )
+            for i, t in enumerate(temps):
+                right.annotate(
+                    f"{t} C",
+                    (xs[i], ys[i]),
+                    textcoords="offset points",
+                    xytext=(6, -12),
+                    fontsize=8,
+                )
+            right.set_title(
+                f"van't Hoff\nΔH = {vanthoff_enthalpy(info) / 1000:.1f} kJ/mol"
+            )
+            right.set_xlabel("1000 / T  (1/K)")
+            right.set_ylabel(ax_labels.right_y)
+            if ax_labels.right_log:
+                right.set_yscale("log")
+            fig.suptitle(f"{sample}: fitted readouts and temperature dependence")
+            pdf.savefig(fig, bbox_inches="tight")
+            plt.close(fig)
+
+
+def run_vanthoff_band(  # ruff: ignore[too-many-arguments]
     ef: EnspireFile,
     note_fp: Path,
     out_dir: Path,
@@ -238,7 +370,7 @@ def run_vanthoff(  # ruff: ignore[too-many-arguments]
     isosbestic : float | str | None
         Normalise every well by its signal at the isosbestic point before
         fitting: a wavelength [nm], ``"auto"`` to locate it per group, or
-        ``None`` (see :func:`~clophfit.prenspire.spectral.plate_isosbestic`).
+        ``None`` (see :func:`~clophfit.prenspire.spectral_run.plate_isosbestic`).
 
     provenance : Mapping[str, object] | None
         The options this run was asked for, written beside the tables as JSON
@@ -262,8 +394,9 @@ def run_vanthoff(  # ruff: ignore[too-many-arguments]
         messages.append(
             EnspireMessage(
                 "note",
-                f"vanthoff: the note carries temperature(s) {seen}; a joint fit "
-                "needs at least two - nothing written, use --method band or global",
+                f"vanthoff-band: the note carries temperature(s) {seen}; a joint fit "
+                "needs at least two - nothing written, use --method band, global, "
+                "vanthoff-band or vanthoff-global",
             )
         )
         return EnspireRunResult(
@@ -275,11 +408,16 @@ def run_vanthoff(  # ruff: ignore[too-many-arguments]
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = note_fp.name.removesuffix("_note.csv")
     table.to_csv(out_dir / f"{stem}_K_vanthoff.csv", index=False)
+    pdf_path = out_dir / f"{stem}_K_vanthoff.pdf"
+    _plot_vanthoff(ef, note_df, models, pdf_path, buffer=buffer)
     write_provenance(
         out_dir / f"{stem}_K_vanthoff.json",
         inputs={"data": str(ef.file), "note": str(note_fp)},
         options=provenance,
-        outputs=[f"{stem}_K_vanthoff.csv", f"{stem}_K_vanthoff.pdf"],
+        outputs=[
+            f"{stem}_K_vanthoff.csv",
+            f"{stem}_K_vanthoff.pdf",
+        ],
     )
     for r in table[table["K"].notna()].itertuples():
         kind, unit = ("pKa", "") if models[str(r.sample)].is_ph else ("Kd", " mM")
@@ -290,7 +428,6 @@ def run_vanthoff(  # ruff: ignore[too-many-arguments]
                 f"(dH {cast('float', r.dH_J_mol) / 1000:.1f} kJ/mol) over {r.n} points",
             )
         )
-    _plot_vanthoff(models, out_dir / f"{stem}_K_vanthoff.pdf")
     return EnspireRunResult(
         written=_written_since(out_dir, before),
         table=table,
@@ -306,111 +443,180 @@ def _trace_draws(posterior: xr.Dataset, var: str) -> np.ndarray:
 
 
 def _plot_vanthoff_bayes(  # ruff: ignore[too-many-statements]
+    ef: EnspireFile,
+    note: pd.DataFrame,
     figdata: list[
         tuple[
             str, bool, dict[tuple[str, str], tuple[np.ndarray, np.ndarray]], Any, float
         ]
     ],
     pdf_path: Path,
+    *,
+    buffer: bool,
 ) -> None:
-    """Per sample: bands with the posterior-median model and its 94 % band, and K vs 1/T."""
+    """Compose measured spectra, their posterior titration, and van't Hoff panels."""
     if not figdata:
         return
-    n = len(figdata)
-    fig, axes = plt.subplots(
-        n, 2, figsize=(10.8, 4.2 * n), squeeze=False, constrained_layout=True
-    )
-    for row, (sample, is_ph, curves, trace, m) in enumerate(figdata):
-        left, right = axes[row]
-        ax_labels = vanthoff_axes_for(is_ph=is_ph)
-        a_draws = _trace_draws(trace.posterior, "A")
-        b_draws = _trace_draws(trace.posterior, "B")
-        keep = np.linspace(0, a_draws.size - 1, min(200, a_draws.size)).astype(int)
-        temps = sorted({t for _band, t in curves})
-        colmap = {t: plt.get_cmap("tab10")(i / 10) for i, t in enumerate(temps)}
-        for (band, t), (x, y) in sorted(curves.items()):
-            if ax_labels.left_log:
-                # a zero concentration has no place on a log axis: it is drawn
-                # at the axis floor, as the least-squares figure does
-                px = np.where(x == 0, ZERO_AT, x)
-                grid = np.logspace(
-                    np.log10(ZERO_AT), np.log10(max(float(np.max(x)), 1.0) * 1.5), 200
+    with PdfPages(pdf_path) as pdf:
+        for sample, is_ph, curves, trace, m in figdata:
+            ax_labels = vanthoff_axes_for(is_ph=is_ph)
+            a_draws = _trace_draws(trace.posterior, "A")
+            b_draws = _trace_draws(trace.posterior, "B")
+            keep = np.linspace(0, a_draws.size - 1, min(200, a_draws.size)).astype(int)
+            temps = sorted({t for _band, t in curves})
+            colmap = {t: plt.get_cmap("tab10")(i / 10) for i, t in enumerate(temps)}
+            band_colors = BAND_COLORS
+            fig = plt.figure(figsize=(18.0, max(3.8 * len(temps), 5.0)))
+            layout = fig.add_gridspec(
+                len(temps),
+                5,
+                width_ratios=(1.0, 1.0, 1.0, 0.9, 0.8),
+                hspace=0.5,
+                wspace=0.4,
+            )
+            spectral_axes = [
+                [fig.add_subplot(layout[row, col]) for col in range(2)]
+                for row in range(len(temps))
+            ]
+            titration_axes = [
+                fig.add_subplot(layout[row, 2]) for row in range(len(temps))
+            ]
+            right = fig.add_subplot(layout[:, 3])
+            posterior_ax = fig.add_subplot(layout[:, 4])
+            _draw_readout_spectra(
+                spectral_axes,
+                ef,
+                note,
+                sample,
+                temps,
+                is_ph=is_ph,
+                buffer=buffer,
+                used_bands=set(curves),
+            )
+            for row, temp in enumerate(temps):
+                titration = titration_axes[row]
+                for band in DIRECT_BANDS:
+                    data = curves.get((band, temp))
+                    if data is None:
+                        continue
+                    x, y = data
+                    grid_x = (
+                        ligand_grid(x)
+                        if ax_labels.left_log
+                        else np.linspace(float(np.min(x)), float(np.max(x)), 200)
+                    )
+                    plot_x = displayed_cl(x) if ax_labels.left_log else x
+                    color = band_colors[band]
+                    titration.scatter(
+                        plot_x, y, s=13, color=color, alpha=0.85, label=band
+                    )
+                    pk = a_draws + b_draws * (1.0 / (float(temp) + ZERO_C) - m)
+                    kd = np.power(10.0, pk)[:, None]
+                    fraction = (
+                        1.0 / (1.0 + np.power(10.0, pk[:, None] - grid_x[None, :]))
+                        if is_ph
+                        else grid_x[None, :] / (grid_x[None, :] + kd)
+                    )
+                    s0 = _trace_draws(trace.posterior, f"s0_{band}_{temp}")
+                    s1 = _trace_draws(trace.posterior, f"s1_{band}_{temp}")
+                    drawn = s0[:, None] + (s1 - s0)[:, None] * fraction
+                    low, high = np.quantile(drawn[keep], [0.03, 0.97], axis=0)
+                    titration.fill_between(
+                        grid_x, low, high, color=color, alpha=0.14, lw=0
+                    )
+                    titration.plot(
+                        grid_x,
+                        np.median(drawn, axis=0),
+                        "-",
+                        lw=1.1,
+                        color=color,
+                    )
+                kdraws = _trace_draws(trace.posterior, f"K_{temp}")
+                low, median, high = (
+                    float(v) for v in np.quantile(kdraws, [0.03, 0.5, 0.97])
                 )
-            else:
-                px = x
-                grid = np.linspace(float(np.min(x)), float(np.max(x)), 200)
-            left.plot(px, y, "o", ms=3.5, color=colmap[t], alpha=0.85)
-            pk = a_draws + b_draws * (1.0 / (float(t) + ZERO_C) - m)
-            kd = np.power(10.0, pk)[:, None]
-            frac = (
-                1.0 / (1.0 + np.power(10.0, pk[:, None] - grid[None, :]))
-                if is_ph
-                else grid[None, :] / (grid[None, :] + kd)
-            )
-            s0 = _trace_draws(trace.posterior, f"s0_{band}_{t}")
-            s1 = _trace_draws(trace.posterior, f"s1_{band}_{t}")
-            drawn = s0[:, None] + (s1 - s0)[:, None] * frac
-            lo, hi = np.quantile(drawn[keep], [0.03, 0.97], axis=0)
-            left.fill_between(grid, lo, hi, color=colmap[t], alpha=0.15, lw=0)
-            left.plot(grid, np.median(drawn, axis=0), "-", lw=1.1, color=colmap[t])
-        for t in temps:
-            left.plot([], [], "o", color=colmap[t], label=f"{t} C")
-        left.legend(fontsize=8)
-        left.set_title(f"{sample}: bands and posterior-median joint model")
-        left.set_xlabel(ax_labels.left_x)
-        left.set_ylabel(ax_labels.left_y)
-        if ax_labels.left_log:
-            left.set_xscale("log")
+                kind = "pKa" if is_ph else "Kd"
+                unit = "" if is_ph else " mM"
+                titration.set_title(
+                    f"{sample} at {temp}°C: {kind} {median:.2f} "
+                    f"[{low:.2f}, {high:.2f}]{unit}",
+                    fontsize=9,
+                )
+                titration.set_xlabel(ax_labels.left_x)
+                titration.set_ylabel(ax_labels.left_y)
+                titration.legend(fontsize=7, frameon=False)
+                if ax_labels.left_log:
+                    style_ligand_axis(titration)
 
-        xs = np.array([1000.0 / (float(t) + ZERO_C) for t in temps])
-        med = np.array([
-            float(np.median(_trace_draws(trace.posterior, f"K_{t}"))) for t in temps
-        ])
-        q = np.array([
-            np.quantile(_trace_draws(trace.posterior, f"K_{t}"), [0.03, 0.97])
-            for t in temps
-        ])
-        right.errorbar(
-            xs,
-            med,
-            yerr=np.vstack([med - q[:, 0], q[:, 1] - med]),
-            fmt="o",
-            color="k",
-            capsize=2,
-        )
-        # the line of the joint model, with the credible band of the pair
-        grid_inv = np.linspace(
-            1.0 / (float(temps[-1]) + ZERO_C), 1.0 / (float(temps[0]) + ZERO_C), 100
-        )
-        fitted = a_draws[keep, None] + b_draws[keep, None] * (grid_inv[None, :] - m)
-        plotted = fitted if is_ph else np.power(10.0, fitted)
-        right.fill_between(
-            grid_inv * 1000,
-            *np.quantile(plotted, [0.03, 0.97], axis=0),
-            color="0.6",
-            alpha=0.3,
-            lw=0,
-        )
-        right.plot(grid_inv * 1000, np.median(plotted, axis=0), "-k", lw=1)
-        for i, t in enumerate(temps):
-            right.annotate(
-                f"{t} C",
-                (xs[i], med[i]),
-                textcoords="offset points",
-                xytext=(6, -12),
-                fontsize=8,
+            xs = np.array([1000.0 / (float(t) + ZERO_C) for t in temps])
+            med = np.array([
+                float(np.median(_trace_draws(trace.posterior, f"K_{t}"))) for t in temps
+            ])
+            q = np.array([
+                np.quantile(_trace_draws(trace.posterior, f"K_{t}"), [0.03, 0.97])
+                for t in temps
+            ])
+            right.errorbar(
+                xs,
+                med,
+                yerr=np.vstack([med - q[:, 0], q[:, 1] - med]),
+                fmt="o",
+                color="k",
+                capsize=2,
             )
-        dh = _trace_draws(trace.posterior, "dH_J_mol") / 1000.0
-        dh_lo, dh_hi = np.quantile(dh, [0.03, 0.97])
-        right.set_title(
-            f"van't Hoff: dH = {np.median(dh):.1f} [{dh_lo:.1f}, {dh_hi:.1f}] kJ/mol"
-        )
-        right.set_xlabel("1000 / T  (1/K)")
-        right.set_ylabel(ax_labels.right_y)
-        if ax_labels.right_log:
-            right.set_yscale("log")
-    fig.savefig(pdf_path, bbox_inches="tight")
-    plt.close(fig)
+            grid_inv = np.linspace(
+                1.0 / (float(temps[-1]) + ZERO_C),
+                1.0 / (float(temps[0]) + ZERO_C),
+                100,
+            )
+            fitted = a_draws[keep, None] + b_draws[keep, None] * (grid_inv[None, :] - m)
+            plotted = fitted if is_ph else np.power(10.0, fitted)
+            right.fill_between(
+                grid_inv * 1000,
+                *np.quantile(plotted, [0.03, 0.97], axis=0),
+                color="0.6",
+                alpha=0.3,
+                lw=0,
+            )
+            right.plot(grid_inv * 1000, np.median(plotted, axis=0), "-k", lw=1)
+            for i, temp in enumerate(temps):
+                right.annotate(
+                    f"{temp} C",
+                    (xs[i], med[i]),
+                    textcoords="offset points",
+                    xytext=(6, -12),
+                    fontsize=8,
+                )
+            dh = _trace_draws(trace.posterior, "dH_J_mol") / 1000.0
+            dh_lo, dh_hi = np.quantile(dh, [0.03, 0.97])
+            right.set_title(
+                f"van't Hoff\nΔH = {np.median(dh):.1f} "
+                f"[{dh_lo:.1f}, {dh_hi:.1f}] kJ/mol"
+            )
+            right.set_xlabel("1000 / T  (1/K)")
+            right.set_ylabel(ax_labels.right_y)
+            if ax_labels.right_log:
+                right.set_yscale("log")
+            for temp, posterior_color in zip(temps, colmap.values(), strict=True):
+                posterior_ax.hist(
+                    _trace_draws(trace.posterior, f"K_{temp}"),
+                    bins=30,
+                    orientation="horizontal",
+                    color=posterior_color,
+                    alpha=0.42,
+                    label=f"{temp}°C",
+                )
+            if ax_labels.right_log:
+                posterior_ax.set_yscale("log")
+            posterior_ax.set_xlabel("draw count")
+            posterior_ax.set_ylabel(ax_labels.right_y)
+            posterior_ax.set_title("K posterior")
+            posterior_ax.legend(fontsize=8, frameon=False)
+            dh_label = f"ΔH = {np.median(dh):.1f} [{dh_lo:.1f}, {dh_hi:.1f}] kJ/mol"
+            right.set_title(f"van't Hoff\n{dh_label}")
+            fig.suptitle(f"{sample}: spectra, fitted titrations, and thermodynamics")
+            pdf.savefig(fig, bbox_inches="tight")
+            plt.close(fig)
 
 
 def run_vanthoff_bayes(  # ruff: ignore[too-many-arguments]
@@ -468,7 +674,7 @@ def run_vanthoff_bayes(  # ruff: ignore[too-many-arguments]
     isosbestic : float | str | None
         Normalise every well by its signal at the isosbestic point before
         fitting: a wavelength [nm], ``"auto"`` to locate it per group, or
-        ``None`` (see :func:`~clophfit.prenspire.spectral.plate_isosbestic`).
+        ``None`` (see :func:`~clophfit.prenspire.spectral_run.plate_isosbestic`).
 
     provenance : Mapping[str, object] | None
         The options this run was asked for, written beside the tables as JSON
@@ -587,17 +793,21 @@ def run_vanthoff_bayes(  # ruff: ignore[too-many-arguments]
         figdata.append((str(name), info.is_ph, curves, trace, m))
     table = pd.DataFrame(rows)
     table.to_csv(out_dir / f"{stem}_K_vanthoff_bayes.csv", index=False)
+    pdf_path = out_dir / f"{stem}_K_vanthoff_bayes.pdf"
+    _plot_vanthoff_bayes(ef, note, figdata, pdf_path, buffer=buffer)
     write_provenance(
         out_dir / f"{stem}_K_vanthoff_bayes.json",
         inputs={"data": str(ef.file), "note": str(note_fp)},
         options=provenance,
-        outputs=[f"{stem}_K_vanthoff_bayes.csv", f"{stem}_K_vanthoff_bayes.pdf"],
+        outputs=[
+            f"{stem}_K_vanthoff_bayes.csv",
+            f"{stem}_K_vanthoff_bayes.pdf",
+        ],
     )
     if x_rows:
         pd.DataFrame(x_rows).to_csv(
             out_dir / f"{stem}_x_vanthoff_bayes.csv", index=False
         )
-    _plot_vanthoff_bayes(figdata, out_dir / f"{stem}_K_vanthoff_bayes.pdf")
     return EnspireRunResult(
         written=_written_since(out_dir, before),
         table=table,

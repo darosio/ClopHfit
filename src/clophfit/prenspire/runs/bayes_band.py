@@ -17,6 +17,12 @@ from clophfit.prenspire import (
     Note,
     bands as bands_module,
 )
+from clophfit.prenspire.plot_style import (
+    cl_colors,
+    displayed_cl,
+    ligand_grid,
+    style_ligand_axis,
+)
 from clophfit.prenspire.provenance import write_provenance
 
 if TYPE_CHECKING:
@@ -78,10 +84,27 @@ def plot_bayes(
         ks = _post_samples(bb.trace, "K")
         pick = ks[:: max(1, len(ks) // 200)]
         for i, (nm, (x, y)) in enumerate(sorted(data.items())):
-            left.plot(x, y, "o", ms=4, color=f"C{i}", alpha=0.85, label=nm)
+            point_x = x if is_ph else displayed_cl(x)
+            if is_ph:
+                left.plot(point_x, y, "o", ms=4, color=f"C{i}", alpha=0.85, label=nm)
+            else:
+                left.scatter(
+                    point_x,
+                    y,
+                    s=16,
+                    color=cl_colors(x),
+                    edgecolor=f"C{i}",
+                    linewidth=0.6,
+                    alpha=0.85,
+                    label=nm,
+                )
             s0 = float(np.median(_post_samples(bb.trace, f"S0_{nm}")))
             s1 = float(np.median(_post_samples(bb.trace, f"S1_{nm}")))
-            grid = np.linspace(float(x.min()), float(x.max()), 200)
+            grid = (
+                np.linspace(float(x.min()), float(x.max()), 200)
+                if is_ph
+                else ligand_grid(x)
+            )
             # same binding_1site the likelihood used, so the drawn band is the
             # fitted one (an independently-written fraction used here used to
             # invert the curve relative to the data)
@@ -104,6 +127,8 @@ def plot_bayes(
         )
         left.set_xlabel("pH" if is_ph else "ligand (mM)")
         left.set_ylabel("normalized signal")
+        if not is_ph:
+            style_ligand_axis(left)
         right.hist(ks, bins=40, color="0.75")
         right.axvline(bb.k, color="k", lw=1)
         right.axvspan(bb.hdi03, bb.hdi97, color="orange", alpha=0.25)
@@ -170,7 +195,7 @@ def run_bayes(  # ruff: ignore[too-many-arguments, too-many-branches, too-many-s
     isosbestic : float | str | None
         Normalise every well by its signal at the isosbestic point before
         fitting: a wavelength [nm], ``"auto"`` to locate it per group, or
-        ``None`` (see :func:`~clophfit.prenspire.spectral.plate_isosbestic`).
+        ``None`` (see :func:`~clophfit.prenspire.spectral_run.plate_isosbestic`).
 
     provenance : Mapping[str, object] | None
         The options this run was asked for, written beside the tables as JSON

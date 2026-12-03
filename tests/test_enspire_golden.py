@@ -82,7 +82,7 @@ CASES: dict[str, tuple[list[str], bool, list[str]]] = {
     "global": (["--method", "global"], True, []),
     "bayes": (["--method", "bayes"], True, BAYES_FAST),
     "global-bayes": (["--method", "global-bayes"], True, [*X_SIGMA, *BAYES_FAST]),
-    "vanthoff": (["--method", "vanthoff"], False, []),
+    "vanthoff": (["--method", "vanthoff-band"], False, []),
     "vanthoff-bayes": (
         ["--method", "vanthoff-bayes"],
         False,

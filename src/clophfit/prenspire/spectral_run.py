@@ -22,6 +22,7 @@ so it has been retired: there is no normalisation step in this path.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -46,6 +47,7 @@ _QC_MAX_PASSES = 2
 # The excitation scan alone: on the readout-arm sweep (module docstring) adding the 420 nm emission
 # scan whole widened the between-session spread (median 0.10 -> 0.14 pH, worst 0.16 -> 0.37).
 EXCITATION_SCAN = ("exc_anionic",)
+_EXCITATION_BANDS = ("exc_anionic", "exc_neutral")
 #: The scan name (see :func:`scan_name`) of the excitation scan, which is where
 #: the chromophore's two-state crossover can be located.
 EXCITATION_SCAN_NAMES = ("excitation",)
@@ -153,6 +155,28 @@ def scan_spectrum(
     return lam, y
 
 
+def parse_isosbestic_reference(value: str) -> tuple[str, float]:
+    """Split ``"<scan>:<nm>`` into the (scan selector, reference wavelength).
+
+    The selector is ``"exc"`` for the excitation scan, or ``"em<excitation>"``
+    for an emission scan excited at that wavelength; case-insensitive.
+    """
+    selector, wavelength = value.rsplit(":", 1)
+    selector = selector.strip().lower()
+    try:
+        nm = float(wavelength)
+    except ValueError as err:
+        msg = (
+            "an isosbestic source must be 'exc:<nm>' or "
+            f"'em<excitation-wavelength>:<nm>', got {value!r}"
+        )
+        raise ValueError(msg) from err
+    if selector != "exc" and not (selector.startswith("em") and selector[2:].isdigit()):
+        msg = "an isosbestic source must be 'exc:<nm>' or 'em<excitation-wavelength>:<nm>'"
+        raise ValueError(msg)
+    return selector, nm
+
+
 def sample_spectra(  # ruff: ignore[too-many-arguments]
     ef: EnspireFile,
     wells: list[str],
@@ -214,9 +238,38 @@ def sample_spectra(  # ruff: ignore[too-many-arguments]
         of two measured quantities - by multiplying Y back by the scan's peak,
         so the same ratio can be drawn at a second wavelength without
         re-scaling the species there.
+
+    Raises
+    ------
+    ValueError
+        If an explicit reference scan selector is invalid or the reference
+        wavelength lies outside that scan's measured range.
     """
     readouts = classify(ef, temp, is_ph=is_ph)
-    labels = list(dict.fromkeys(r.label for r in readouts if r.name in bands))
+    selected_labels = list(dict.fromkeys(r.label for r in readouts if r.name in bands))
+    reference_scan: str | None = None
+    reference_wavelength: float | None = None
+    if isinstance(isosbestic, str) and ":" in isosbestic:
+        selector, reference_wavelength = parse_isosbestic_reference(isosbestic)
+        reference_scan = (
+            "excitation" if selector == "exc" else f"emission {int(selector[2:])}"
+        )
+    use_excitation_reference = isosbestic is not None and not any(
+        band in _EXCITATION_BANDS for band in bands
+    )
+    if reference_scan is not None:
+        reference_labels = [
+            r.label
+            for r in readouts
+            if scan_name(ef, r.label).startswith(reference_scan)
+        ]
+    else:
+        reference_labels = (
+            [r.label for r in readouts if r.name in _EXCITATION_BANDS]
+            if use_excitation_reference
+            else []
+        )
+    labels = list(dict.fromkeys([*selected_labels, *reference_labels]))
     if not labels:
         return {}, wells, x, {}
     blanks = blank_rows(band_values(ef, readouts[0], wells))
@@ -234,20 +287,183 @@ def sample_spectra(  # ruff: ignore[too-many-arguments]
         out[name] = (lam, y / peaks[name])
     if isosbestic is not None:
         lam_iso = (
-            plate_isosbestic(out, x, x_min=PH_ACID_END if is_ph else None, is_ph=is_ph)
+            reference_wavelength
+            if reference_wavelength is not None
+            else plate_isosbestic(
+                out, x, x_min=PH_ACID_END if is_ph else None, is_ph=is_ph
+            )
             if isinstance(isosbestic, str)
             else float(isosbestic)
         )
         if lam_iso is not None:
-            key = next(
-                (k for k in out if k == "excitation" or k.startswith("excitation ")),
-                next(iter(out)),
+            key = (
+                next(
+                    (k for k in out if k.startswith(reference_scan)),
+                    None,
+                )
+                if reference_scan is not None
+                else next(
+                    (
+                        k
+                        for k in out
+                        if k == "excitation" or k.startswith("excitation ")
+                    ),
+                    next(iter(out)),
+                )
             )
+            if key is None:
+                msg = f"no scan matches isosbestic reference {reference_scan!r}"
+                raise ValueError(msg)
             out = normalise_to_isosbestic(out, lam_iso, scan=key, band=iso_band)
+    if use_excitation_reference or reference_scan is not None:
+        selected_scans = {scan_name(ef, label) for label in selected_labels}
+        out = {
+            name: spectrum for name, spectrum in out.items() if name in selected_scans
+        }
+        peaks = {name: peak for name, peak in peaks.items() if name in selected_scans}
+    _flag_peak_drift(out, x)
     return out, wells, x, peaks
 
 
+#: A scan whose peak moves further than this across the titration has stopped
+#: measuring one band, and a two-state model will misread the change as state.
+_PEAK_DRIFT_NM = 25.0
+#: Share of a scan's peak below which a wavelength counts as silent, used to
+#: locate the peak robustly against flat noise floors.
+_PEAK_FLOOR_FRAC = 0.05
+
+
+def scan_peak_drift(
+    lam: ArrayF, values: ArrayF, x: ArrayF
+) -> tuple[float, float] | None:
+    """Peak wavelength at each end of the titration, and how far it moved.
+
+    A two-state model assumes the scan is a mixture of two fixed spectra, so its
+    peak must sit between theirs and move with the state fraction. A peak that
+    travels much further - or jumps to a different feature entirely - means the
+    scan carries something the model does not have: on the A08 and E08
+    278 nm-excited scans the flat tryptophan band takes over as the EGFP band is
+    quenched, and on G10's excitation scan the peak jumps from 426 nm to 260 nm
+    past 40 mM chloride. In each case the model booked the change as protein
+    loading or as a shifted axis.
+
+    Parameters
+    ----------
+    lam : ArrayF
+        Wavelengths of one scan.
+    values : ArrayF
+        ``(n_lambda, n_wells)`` signal.
+    x : ArrayF
+        Titrant per well, used only to order the wells.
+
+    Returns
+    -------
+    tuple[float, float] | None
+        ``(first-end peak, last-end peak)`` in nm, or ``None`` when fewer than
+        three wells carry signal.
+    """
+    lam_a = np.asarray(lam, dtype=np.float64)
+    y = np.asarray(values, dtype=np.float64)
+    if y.ndim != 2 or y.shape[1] < 3:  # ruff: ignore[magic-value-comparison] - two wells cannot show drift
+        return None
+    peak = np.nanmax(y, axis=1)
+    if not np.isfinite(peak).any() or np.nanmax(peak) <= 0:
+        return None
+    # keep only the wavelengths where some well actually has signal: a flat
+    # noise floor can otherwise win the argmax once the real band is quenched
+    keep = peak > _PEAK_FLOOR_FRAC * np.nanmax(peak)
+    if keep.sum() < 2:  # ruff: ignore[magic-value-comparison]
+        return None
+    order = np.argsort(np.asarray(x, dtype=np.float64), kind="stable")
+    first = int(order[0])
+    last = int(order[-1])
+    peaks = []
+    for well in (first, last):
+        column = np.where(keep, y[:, well], np.nan)
+        if not np.isfinite(column).any():
+            return None
+        idx = int(np.nanargmax(column))
+        # an argmax at either edge of the retained window is not a peak: the
+        # spectrum is still rising (or falling) when the scan stops. Reporting
+        # it as one made every good pH plate look as though its excitation peak
+        # travelled 70-77 nm, because at high pH the anionic band runs off the
+        # 500 nm end of the scan.
+        if idx == 0 or idx == column.size - 1:
+            return None
+        peaks.append(float(lam_a[idx]))
+    return peaks[0], peaks[1]
+
+
+def _flag_peak_drift(
+    spectra: dict[str, tuple[ArrayF, ArrayF]],
+    x: ArrayF,
+) -> dict[str, float]:
+    """Warn on each scan whose peak moves across the titration, and record it.
+
+    The check is advisory: it does not drop a scan, because only the user knows
+    whether the second feature is part of the physics. What it does is make the
+    condition visible before a fit books the drift as loading or as a shifted
+    axis - four separate plates in this campaign needed that diagnosis by hand.
+
+    Parameters
+    ----------
+    spectra : dict[str, tuple[ArrayF, ArrayF]]
+        Scan name to ``(wavelengths, values)``, as built by
+        :func:`sample_spectra`.
+    x : ArrayF
+        Titrant per well, aligned with the columns.
+
+    Returns
+    -------
+    dict[str, float]
+        The drift [nm] of each scan that moved further than the threshold.
+    """
+    drift: dict[str, float] = {}
+    for scan, (lam, values) in spectra.items():
+        ends = scan_peak_drift(lam, values, x)
+        if ends is None:
+            continue
+        moved = abs(ends[1] - ends[0])
+        if moved <= _PEAK_DRIFT_NM:
+            continue
+        drift[scan] = moved
+        warnings.warn(
+            f"{scan}: the peak moves {ends[0]:.0f} nm -> {ends[1]:.0f} nm across "
+            f"the titration ({moved:.0f} nm). A two-state model assumes the scan "
+            "is a mixture of two fixed spectra, so this drift will be booked as "
+            "state fraction, loading or axis shift - check whether the scan "
+            "carries a second, non-titrating band (tryptophan, protein "
+            "absorbance) before trusting K from it",
+            UserWarning,
+            stacklevel=3,
+        )
+    return drift
+
+
 def _row(base: dict[str, object], subset: str, fit: SpectralFit) -> dict[str, object]:
+    """One K-table row, with the residual tests beside the estimate.
+
+    The tests need the standardized residual in a stated order: here each well's
+    wavelength series in turn (Fortran order over the (n_lambda, n_wells)
+    matrix), so a p-value means "correlated along the spectrum", not "along the
+    titration". ``n_params`` counts the two species and the per-well amplitudes,
+    which is the shrinkage the chi-square dof must account for.
+    """
+    from clophfit.fitting.residual_tests import (  # ruff: ignore[import-outside-top-level]
+        ljung_box,
+        reduced_chi2,
+    )
+
+    z = np.hstack([
+        (np.asarray(fit.residuals[k], float) / fit.sigma[k]).ravel(order="F")
+        for k in sorted(fit.residuals)
+    ])
+    n_lam = sum(np.asarray(v).shape[0] for v in fit.residuals.values())
+    try:
+        chi = reduced_chi2(z, 2 * n_lam + fit.n_wells)
+        lb = ljung_box(z, max_lag=10)
+    except ValueError:  # too few residuals for a dof or a lag
+        chi, lb = {"p": float("nan"), "chi2_per_dof": float("nan")}, {"p": float("nan")}
     return {
         **base,
         "subset": subset,
@@ -260,6 +476,9 @@ def _row(base: dict[str, object], subset: str, fit: SpectralFit) -> dict[str, ob
         "hill": fit.hill,
         "n": fit.n_wells,
         "sv_ratio": float(fit.residual_sv[0] / fit.residual_sv[1]),
+        "chi2_per_dof": chi["chi2_per_dof"],
+        "chi2_p": chi["p"],
+        "lb_p_wavelength": lb["p"],
     }
 
 
@@ -742,6 +961,13 @@ class FitPanel:
     title: str
     iso_nm: float | None
     peaks: Mapping[str, float] | None
+    wells: tuple[str, ...] = ()
+    """Well label per column of every spectrum, in column order.
+
+    A note can name more wells than the export yields (blank plate rows are
+    dropped), so the note's list is not a safe index into the spectra. This is
+    the list the fit actually consumed; empty when the panel was built without it.
+    """
 
 
 @dataclass(frozen=True)
@@ -754,7 +980,7 @@ class SpectralRun:
     inspect_text: str = ""
 
 
-def fit_titrations_spectral(  # ruff: ignore[too-many-arguments, too-many-statements, complex-structure]
+def fit_titrations_spectral(  # ruff: ignore[too-many-arguments, too-many-statements, complex-structure, too-many-branches]
     ef: EnspireFile,
     note: pd.DataFrame,
     *,
@@ -869,11 +1095,22 @@ def fit_titrations_spectral(  # ruff: ignore[too-many-arguments, too-many-statem
             else isosbestic
         )
         iso_nm: float | None = None
-        if isinstance(lam, str):
+        if isinstance(lam, str) and ":" not in lam:
             # resolve "auto"/"auto-scale" here rather than inside sample_spectra, so
             # the figure can be divided by the same wavelength the fit used
+            reference_bands = (
+                bands
+                if any(band in _EXCITATION_BANDS for band in bands) or ":" in lam
+                else (*bands, *_EXCITATION_BANDS)
+            )
             raw, _w, xr, _peaks = sample_spectra(
-                ef, wells, x, str(temp), is_ph=is_ph, buffer_wells=buf, bands=bands
+                ef,
+                wells,
+                x,
+                str(temp),
+                is_ph=is_ph,
+                buffer_wells=buf,
+                bands=reference_bands,
             )
             iso_nm = (
                 plate_isosbestic(
@@ -882,10 +1119,11 @@ def fit_titrations_spectral(  # ruff: ignore[too-many-arguments, too-many-statem
                     x_min=PH_ACID_END if is_ph else None,
                     is_ph=is_ph,
                 )
-                if raw
+                if raw and ":" not in lam
                 else None
             )
-            lam = iso_nm
+            if ":" not in lam:
+                lam = iso_nm
         elif isinstance(lam, float):
             iso_nm = lam
         spectra, wells, x, peaks = sample_spectra(
@@ -1014,6 +1252,7 @@ def fit_titrations_spectral(  # ruff: ignore[too-many-arguments, too-many-statem
             title=f"{name} at {temp}",
             iso_nm=iso_nm,
             peaks=peaks,
+            wells=tuple(wells),
         )
         fits[f"{name} {temp}"] = fit
         if inspect:
@@ -1329,8 +1568,6 @@ def model_isosbestic(
         The crossing [nm], or ``None`` when the species do not cross above
         ``lam_min`` or the fit fails.
     """
-    from clophfit.fitting.spectral import fit_spectra_global  # ruff: ignore[import-outside-top-level]
-
     xa = np.asarray(x, dtype=np.float64)
     keep = np.ones(xa.size, dtype=bool) if x_min is None else xa >= x_min
     if keep.sum() < 5:  # ruff: ignore[magic-value-comparison] - four wells is the fit's own floor

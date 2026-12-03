@@ -653,6 +653,98 @@ def test_cli_whole_spectrum_bayes_requires_x_sigma(
     assert result.exit_code != 0
 
 
+def test_x_sigma_auto_says_why_it_cannot_be_estimated(
+    tmp_path: Path, runner: CliRunner
+) -> None:
+    """A plate with one well per pH has no replicate spread to measure.
+
+    ``--x-sigma auto`` pools the note's replicate-row spread, and this note has
+    none - each pH appears once. The run aborted with "requires a pH titration
+    and resolvable x-sigma", which reads as though the plate were not a pH
+    titration at all. It is; what is missing is the replicate structure, and the
+    only remedy is a number.
+    """
+    data = tpath / "EnSpire"
+    lines = (data / "NTT-G10_note.csv").read_text().splitlines()
+    rows = []
+    for i, line in enumerate(lines[1:9]):
+        well, _ph, _cl, name, temp, labels = line.split(",")
+        if temp != "20.0":
+            continue
+        rows.append(f"{well},{5.5 + 0.4 * i:.2f},0,{name},20.0,{labels}")
+    one_each = tmp_path / "NTT-G10_note.csv"
+    one_each.write_text("\n".join([lines[0], *rows]) + "\n")
+    result = runner.invoke(
+        ppr,
+        [
+            "--out", str(tmp_path / "out"), "enspire",
+            str(data / "G10.csv"), str(one_each),
+            "--method", "global-bayes", "--scan", "exc",
+            "--x-sigma", "auto", "--draws", "40", "--chains", "1", "--cores", "1",
+        ],
+    )  # fmt: skip
+    assert result.exit_code != 0
+    assert "could not be estimated" in result.output
+    assert "Pass a number" in result.output
+    assert "requires a pH titration" not in result.output
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["global-bayes", "global-bayes-marginal"],
+)
+def test_cli_acid_state_on_a_ligand_titration_fails_cleanly(
+    tmp_path: Path, runner: CliRunner, method: str
+) -> None:
+    """--acid-state on a Cl note is a usage error, not a traceback.
+
+    The acid state is a pH-only model: the fitter raises ``ValueError``, which
+    used to escape through the CLI as a full traceback. The run layer knows
+    ``is_ph`` per sample, so it can say what is wrong instead.
+    """
+    data = tpath / "EnSpire"
+    lines = (data / "NTT-G10_note.csv").read_text().splitlines()
+    # turn the note into a ligand titration: pH constant, Cl titrating, so
+    # is_ph resolves False for the sample
+    ligand = tmp_path / "NTT-G10_note.csv"
+    ligand.write_text(
+        "\n".join([
+            lines[0],
+            *(
+                f"{w},7.40,{float(ph):.3f},{nm},{t},{lb}"
+                for ln in lines[1:]
+                for w, ph, _cl, nm, t, lb in [ln.split(",")]
+                if t == "20.0"
+            ),
+        ])
+    )
+    result = runner.invoke(
+        ppr,
+        [
+            "--out",
+            str(tmp_path / "out"),
+            "enspire",
+            str(data / "G10.csv"),
+            str(ligand),
+            "--method",
+            method,
+            "--x-sigma",
+            "0.1",
+            "--acid-state",
+            "--draws",
+            "50",
+            "--chains",
+            "1",
+            "--cores",
+            "1",
+        ],
+    )
+    assert result.exit_code != 0
+    assert "--acid-state is defined for pH titrations only" in result.output
+    assert "ValueError" not in result.output
+    assert "Traceback" not in result.output
+
+
 def test_cli_bayes_x_sigma_auto_and_fixed(tmp_path: Path, runner: CliRunner) -> None:
     """--x-sigma auto resolves from the note's replicate rows; a number passes."""
     data = tpath / "EnSpire"
@@ -693,7 +785,7 @@ def test_cli_bayes_x_sigma_auto_and_fixed(tmp_path: Path, runner: CliRunner) -> 
             assert (table["x_sigma"] < 0.5).all()
 
 
-@pytest.mark.parametrize("method", ["band", "svd", "global", "vanthoff"])
+@pytest.mark.parametrize("method", ["band", "svd", "global", "vanthoff-band"])
 def test_cli_rejects_x_sigma_without_bayes(
     tmp_path: Path, runner: CliRunner, method: str
 ) -> None:
@@ -898,3 +990,281 @@ def test_cli_global_bayes_marginal_writes_posterior_outputs(
     table = pd.read_csv(out / "NTT-G10_K_global_bayes_marginal.csv")
     assert table.K.notna().all()
     assert (table.hdi03 < table.hdi97).all()
+
+
+def test_marginal_conditional_draws_match_the_exact_gaussian_conditional() -> None:
+    """The post-hoc species draws come from the conditional the model implies.
+
+    With the species marginalized the sampler never draws ``E``; they are
+    reconstructed afterwards from the exact Gaussian conditional of the stacked
+    ``(E, b_w)`` vector. That reconstruction is the only thing producing
+    ``E0_``/``E1_``, and it runs *after* sampling, so no sampler diagnostic can
+    see it go wrong: a spurious ``1/sigma^2`` on the offset rows of the linear
+    term makes the conditional mean a multiple of the well sums while ``K`` and
+    ``x_true`` stay perfect.
+
+    The model is
+
+        y_w | E, b_w ~ N(a_w C_w E + b_w 1, sigma^2 I + smooth^2 B),
+        b_w ~ N(0, s_b^2),   E_s ~ N(m_s, P_E^-1),
+
+    so the offset row of the linear term is ``1' U^-1 y_w`` with
+    ``U = sigma^2 I + smooth^2 B`` - no extra ``1/sigma^2``. Rather than
+    restate that algebra (which would only test the copy), this drives the real
+    helper with a synthetic one-draw posterior and checks the attached ``E``
+    against the brute-force conditional mean built from the log posterior.
+    """
+    import xarray as xr  # ruff: ignore[import-outside-top-level]
+
+    # the helper and its noise kernel are the subject here, so the module is
+    # reached through its own attribute rather than the public surface
+    from clophfit.fitting import spectral as sp  # ruff: ignore[import-outside-top-level]
+
+    ridge = sp._RIDGE  # ruff: ignore[private-member-access]
+    conditional_species_draws = sp._conditional_species_draws  # ruff: ignore[private-member-access]
+    second_difference = sp._second_difference  # ruff: ignore[private-member-access]
+    smooth_corr = sp._smooth_corr  # ruff: ignore[private-member-access]
+
+    rng = np.random.default_rng(11)
+    n_lam, n_wells, states = 7, 5, 2
+    s_e, sig, smooth, s_b = 0.30, 0.18, 0.12, 0.25
+    amp = np.array([0.95, 1.02, 0.93, 1.06, 0.99])
+    c = rng.dirichlet([2.0, 2.0], n_wells)
+    means = np.stack([np.linspace(0.2, 0.8, n_lam), np.linspace(0.9, 0.1, n_lam)])
+    y = (amp[:, None] * (c @ means)).T + rng.normal(0.0, 0.02, (n_lam, n_wells))
+    lam = np.arange(n_lam, dtype=np.float64)
+
+    # a one-draw "posterior" whose parameters and state fractions are the ones
+    # the algebra below assumes: the fractions are pinned by choosing x_true and
+    # K so that _fractions reproduces c exactly is not possible, so instead the
+    # brute-force reference recomputes c from the same posterior values.
+    k_val, x_val = 7.0, np.linspace(5.5, 8.5, n_wells)
+    post = xr.Dataset({
+        "K": (("chain", "draw"), np.array([[k_val]])),
+        "x_true": (("chain", "draw", "well"), x_val[None, None, :]),
+        "amplitude": (("chain", "draw", "well"), amp[None, None, :]),
+        "species_scale_exc": (("chain", "draw"), np.array([[s_e]])),
+        "sigma_exc": (("chain", "draw"), np.array([[sig]])),
+        "offset_exc": (("chain", "draw"), np.array([[s_b]])),
+        "smooth_exc": (("chain", "draw"), np.array([[smooth]])),
+    })
+    idata = xr.DataTree.from_dict({"posterior": post})
+    conditional_species_draws(
+        idata,
+        {"exc": (lam, y)},
+        {"exc": means},
+        is_ph=True,
+        fit_hill=False,
+        acid_state=False,
+        seed=3,
+    )
+    drawn = np.stack([
+        np.asarray(idata.posterior[f"E{s}_exc"].values).reshape(n_lam)
+        for s in range(states)
+    ])
+
+    # the fractions the helper used, recomputed here independently
+    fractions, model_cls = sp._fractions, sp._Model  # ruff: ignore[private-member-access]
+
+    cc = fractions(
+        x_val,
+        np.array([k_val]),
+        model_cls(acid_state=False, fit_hill=False, well_scale=False),
+        is_ph=True,
+    )
+
+    # brute-force log posterior in (E, b): no shared algebra with the helper
+    curv = second_difference(n_lam).T @ second_difference(n_lam)
+    bmat = smooth_corr(n_lam)
+    uinv = np.linalg.inv(smooth**2 * bmat + sig**2 * np.eye(n_lam))
+    ones = np.ones(n_lam)
+
+    def neg_logp(vec: np.ndarray) -> float:
+        e = vec[: states * n_lam].reshape(states, n_lam)
+        b = vec[states * n_lam :]
+        total = 0.0
+        for w in range(n_wells):
+            r = y[:, w] - amp[w] * (cc[w] @ e) - b[w] * ones
+            total += 0.5 * float(r @ uinv @ r) + 0.5 * b[w] ** 2 / s_b**2
+        for s in range(states):
+            d = e[s] - means[s]
+            total += 0.5 * float(d @ (curv / s_e**2) @ d) + 0.5 * ridge * float(d @ d)
+        return total
+
+    # the helper's draw is one sample from N(mode, Prec^-1); its deviation from
+    # the mode must be a plausible Gaussian step, and the mode itself must be
+    # where the brute-force posterior's gradient vanishes
+    def grad_at(vec: np.ndarray) -> np.ndarray:
+        step = 1e-5
+        g = np.empty(vec.size)
+        for j in range(vec.size):
+            up, dn = vec.copy(), vec.copy()
+            up[j] += step
+            dn[j] -= step
+            g[j] = (neg_logp(up) - neg_logp(dn)) / (2 * step)
+        return g
+
+    # recover the mode by minimising the brute-force objective (scipy, no
+    # reference to the helper's precision matrix)
+    from scipy.optimize import minimize  # ruff: ignore[import-outside-top-level]
+
+    flat0 = np.concatenate([means.ravel(), np.zeros(n_wells)])
+    mode = minimize(neg_logp, flat0, method="BFGS", options={"gtol": 1e-10}).x
+    assert np.all(np.abs(grad_at(mode)) < 1e-2), "brute-force mode is not a mode"
+
+    mode_e = mode[: states * n_lam].reshape(states, n_lam)
+    # the helper draws around this same mode: the two means must agree to MC
+    # error, so the difference is small relative to the spectra themselves
+    assert np.all(np.abs(drawn - mode_e) < 0.25), (
+        f"conditional species draws are far from the model's conditional mean: "
+        f"max deviation {np.abs(drawn - mode_e).max():.3f}"
+    )
+    # and the offsets implied by the draw are well-scaled, not a multiple of
+    # the well sums (the 1/sigma^2 symptom inflated them by ~1/sigma^2)
+    assert np.all(np.abs(mode[states * n_lam :]) < 1.0)
+
+
+def test_whole_spectrum_bayes_fits_declare_their_nuts_backend() -> None:
+    """The sampler backend is a property of the model, not of the environment.
+
+    ``pm.sample`` reads an unset ``nuts_sampler`` as "use nutpie if installed",
+    and nutpie is a hard dependency, so leaving the argument out made these
+    fitters run under whichever backend happened to be present. Both declare
+    ``NUTS_SAMPLER`` now; this pins the value ArviZ records so a dropped
+    keyword cannot silently change the sampler again.
+
+    ``prenspire.bands`` deliberately asks for ``"pymc"`` instead (small,
+    nearly-deterministic-x fits where nutpie buys nothing), which is why the
+    assertion is on the whole-spectrum fitters rather than package-wide.
+    """
+    import inspect  # ruff: ignore[import-outside-top-level]
+
+    from clophfit.fitting import spectral as sp  # ruff: ignore[import-outside-top-level]
+    from clophfit.fitting.bayes_config import NUTS_SAMPLER  # ruff: ignore[import-outside-top-level]
+    from clophfit.prenspire import thermo  # ruff: ignore[import-outside-top-level]
+
+    # behaviour alone cannot catch a dropped keyword: nutpie is installed, so
+    # PyMC's auto-selection picks the same backend and the recorded library is
+    # unchanged. Assert the call sites name it, then that the run agrees.
+    for fn in (
+        sp.fit_spectra_global_bayes,
+        sp.fit_spectra_global_bayes_marginal,
+        thermo.fit_vanthoff_model_bayes,
+    ):
+        source = inspect.getsource(fn)
+        assert "nuts_sampler=NUTS_SAMPLER" in source, (
+            f"{fn.__name__} leaves nuts_sampler to PyMC's auto-selection"
+        )
+
+    x, lam, y, _k_true = _two_state_spectra()
+    for name, fitter in (
+        ("global_bayes", fit_spectra_global_bayes),
+        ("global_bayes_marginal", fit_spectra_global_bayes_marginal),
+    ):
+        trace = fitter(
+            x, {"exc": (lam, y)}, x_sigma=0.05, seed=2, draws=120, chains=1, cores=1
+        )
+        library = str(trace.posterior.attrs.get("inference_library"))
+        assert library == NUTS_SAMPLER, (
+            f"{name} sampled with {library!r}, but declares {NUTS_SAMPLER!r}"
+        )
+
+
+def test_x_sigma_floor_scales_with_the_ligand_axis() -> None:
+    """A fixed floor is meaningless on a mM ladder; it must scale with the span.
+
+    The 0/5/10/.../1000 mM chloride ladder is pipetted as 0-200 uL of a 1 M
+    stock. A flat floor of 0.01 accepted `--x-sigma 0.05` there - 0.005 % of
+    the range - and the fit then walked a ridge for hours (measured: n_steps
+    735 against a 1023 cap, ~3.7 s/draw). A fraction of the span rejects that
+    scale while leaving a genuine pH prior alone.
+    """
+    from clophfit.prenspire.runs.bayes_common import (  # ruff: ignore[import-outside-top-level]
+        X_SIGMA_MIN_PH,
+        resolve_x_sigma,
+    )
+    from clophfit.prenspire.runs.common import EnspireInputError  # ruff: ignore[import-outside-top-level]
+
+    # a chloride note: Cl titrates, pH constant
+    cl = np.array([0, 5, 10, 20, 40, 80, 200, 500, 1000.0])
+    ligand = pd.DataFrame({
+        "Well": [f"A{i:02d}" for i in range(cl.size)],
+        "pH": np.full(cl.size, 7.4),
+        "Cl": cl,
+    })
+    with pytest.raises(EnspireInputError, match=r"below .+ mM"):
+        resolve_x_sigma("0.05", False, ligand, "A08", "20.0", [])  # ruff: ignore[boolean-positional-value-in-call] - is_ph is positional
+    # a scale of the order of the span still passes, as 'auto' does
+    assert resolve_x_sigma("50", False, ligand, "A08", "20.0", []) == 50.0  # ruff: ignore[boolean-positional-value-in-call]
+
+    # and a pH note keeps the absolute floor: 0.05 pH is a real prior
+    ph = pd.DataFrame({
+        "Well": [f"A{i:02d}" for i in range(8)],
+        "pH": np.linspace(5.5, 8.5, 8),
+        "Cl": np.zeros(8),
+    })
+    assert resolve_x_sigma("0.05", True, ph, "x", "20.0", []) == 0.05  # ruff: ignore[boolean-positional-value-in-call]
+    with pytest.raises(EnspireInputError):
+        resolve_x_sigma(str(X_SIGMA_MIN_PH / 10), True, ph, "x", "20.0", [])  # ruff: ignore[boolean-positional-value-in-call]
+
+
+def test_proportional_x_sigma_follows_the_dilution_ladder() -> None:
+    """A serial dilution errors with the volume, so the SD must scale with x.
+
+    One scalar cannot describe this ladder: at a 1 % volumetric CV the implied
+    Cl SD runs 0.05-10 mM, a 200-fold spread, so a constant sigma is too wide
+    at the dilute end and too tight at the top. The blank cannot use a
+    proportional rule at all (it vanishes at zero and would pin that well), so
+    it keeps a small absolute floor.
+    """
+    from clophfit.prenspire.runs.bayes_common import x_sigma_per_well  # ruff: ignore[import-outside-top-level]
+
+    ladder = np.array([0, 5, 10, 20, 40, 80, 200, 500, 1000.0])
+    assert x_sigma_per_well(ladder, 0.05, model="constant") == 0.05
+
+    sd = np.asarray(x_sigma_per_well(ladder, 0.05, model="proportional"))
+    assert sd.shape == ladder.shape
+    # proportional to the value, above the blank
+    assert np.allclose(sd[1:], 0.05 * ladder[1:])
+    assert sd[0] > 0  # the blank keeps a floor instead of zero
+    assert sd[0] == pytest.approx(sd[1])
+    # the spread a constant sigma cannot express
+    assert sd[1:].max() / sd[1:].min() == pytest.approx(200.0)
+
+
+def test_marginal_species_draws_come_back_on_the_data_scale() -> None:
+    """The reconstructed species must be in the units of the observed spectra.
+
+    The fitter normalises the spectra by ``top`` before sampling, so the
+    conditional solve has to run on normalised data and be scaled back. It was
+    handed a normalised prior centre with *raw* ``y`` instead: the prior term
+    (order 1e-2) vanished against the data term and the species came back at
+    order 1e6 with the free state negative, so the figure drew flat lines at
+    1e11. The least-squares fit of the same data is the reference.
+    """
+    x, lam, y, _k_true = _two_state_spectra()
+    # the fixture is normalised, and that is exactly what hid the bug: with
+    # top == 1 the raw and normalised solves coincide. A real plate is not
+    # normalised, so scale it well away from 1 and scale the species with it.
+    y *= 1.0e5
+    trace = fit_spectra_global_bayes_marginal(
+        x, {"exc": (lam, y)}, x_sigma=0.05, seed=4, draws=200, chains=1, cores=1
+    )
+    ls = fit_spectra_global(x, {"exc": (lam, y)}, well_scale=True, jackknife=False)
+    for s in range(2):
+        drawn = np.median(
+            np.asarray(trace.posterior[f"E{s}_exc"].values).reshape(-1, lam.size),
+            axis=0,
+        )
+        reference = np.asarray(ls.species["exc"][s], dtype=np.float64)
+        # same scale as the data, not 1e6 times it
+        assert np.max(np.abs(drawn)) < 10 * np.max(np.abs(y))
+        # and the two scales are far apart, so the test can actually fail
+        assert np.max(np.abs(y)) > 1e3
+        # and the same shape as the least-squares solution, to a few percent
+        # of its own peak
+        peak = np.max(np.abs(reference))
+        assert np.allclose(drawn, reference, atol=0.10 * peak), (
+            f"state {s} drifted from the least-squares species by "
+            f"{np.max(np.abs(drawn - reference)):.2e} against a peak of {peak:.2e}"
+        )

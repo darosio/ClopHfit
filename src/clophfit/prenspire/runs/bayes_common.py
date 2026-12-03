@@ -10,7 +10,7 @@ from clophfit.prenspire import (
     EnspireFile,
     bands as bands_module,
 )
-from clophfit.prenspire.spectral import (
+from clophfit.prenspire.spectral_run import (
     isosbestic_by_group,
 )
 
@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     import pandas as pd
+
+    from clophfit.clophfit_types import ArrayF
 
 
 from clophfit.prenspire.runs.common import EnspireInputError, EnspireMessage
@@ -31,9 +33,29 @@ _BFMI_SCREEN = 0.3
 _TREEDEPTH_SCREEN = 0.2
 
 
-# Prior SD (pH) floor for --x-sigma: strictly positive, and small enough to
-# keep the posterior honest instead of smearing every point onto its plateau.
+# Prior SD floor for --x-sigma. On a pH axis it is an absolute pH: strictly
+# positive, and small enough to keep the posterior honest instead of smearing
+# every point onto its plateau. On a ligand axis the same number is *meaningsless* -
+# a chloride ladder built by diluting a 1 M stock runs 0-1000 mM, where 0.01 mM
+# pins the latent axis to four significant figures and the geometry collapses
+# (measured on A08 Cl: n_steps 735 of a 1023 cap, 3745 ms/draw, so the defaults
+# would need hours per plate). The floor there is a fraction of the axis span
+# instead, which is also how the error in a serial dilution actually scales.
 X_SIGMA_MIN_PH = 0.01
+#: Fraction of the ligand axis span below which --x-sigma is refused. A pipette
+#: error is proportional to the volume dispensed, so the error differs across a
+#: geometric ladder; this floor only rejects a scale that cannot mean anything,
+#: it does not assert the right one.
+#:
+#: Kept deliberately low. On A08 Cl the recorded axis spans 0-1000 mM and a
+#: `--x-sigma 0.2` - 0.02 % of the span - still sampled cleanly (R-hat 1.006,
+#: ESS 895, 0 divergences) because the likelihood pulls the well SDs to about
+#: 20 % of each recorded value regardless of the prior: 0.46 mM at the blank
+#: rising to 180 mM at 1000 mM. So the prior is a loose ceiling here, not the
+#: thing setting the scale, and a strict floor would reject working values
+#: (2 % also rejects `auto`, which resolves to 0.02 mM on this note). This
+#: exists to catch a units mistake, not to police the axis model.
+X_SIGMA_MIN_SPAN_FRACTION = 1e-4
 
 
 def _diag_number(diag: Mapping[str, object], key: str) -> float | None:
@@ -143,6 +165,8 @@ def resolve_x_sigma(  # ruff: ignore[too-many-arguments, too-many-positional-arg
     name: str,
     t: str,
     messages: list[EnspireMessage],
+    *,
+    x_sigma_model: str = "constant",
 ) -> float | None:
     """Resolve ``--x-sigma`` for one (sample, temperature) bayes fit.
 
@@ -177,4 +201,119 @@ def resolve_x_sigma(  # ruff: ignore[too-many-arguments, too-many-positional-arg
         units = "pH" if is_ph else "mM"
         msg = f"--x-sigma must be >= {X_SIGMA_MIN_PH} {units} (or 'auto')"
         raise EnspireInputError(msg)
+    if not is_ph:
+        axis = one[xcol].to_numpy(dtype=np.float64)
+        span = float(axis.max() - axis.min()) if axis.size else 0.0
+        if x_sigma_model == "proportional":
+            # proportional scales the SD with each well, so sigma is a *fraction*
+            # of the value and comparing it with a mM floor is a category error:
+            # 0.05 here means 5 %, which is a perfectly sane prior
+            floor = X_SIGMA_MIN_SPAN_FRACTION
+            if span > 0 and sigma < floor:
+                msg = (
+                    f"--x-sigma {sigma:g} is a fraction of each well's own value "
+                    f"under --x-sigma-model proportional, so it is below the "
+                    f"{floor:.0%} floor; pass e.g. 0.05 for 5 %"
+                )
+                raise EnspireInputError(msg)
+        elif span > 0:
+            floor = X_SIGMA_MIN_SPAN_FRACTION * span
+            if sigma < floor:
+                msg = (
+                    f"--x-sigma {sigma:g} mM is below {floor:.3g} mM, i.e. "
+                    f"{X_SIGMA_MIN_SPAN_FRACTION:.0%} of this sample's "
+                    f"{axis.min():g}-{axis.max():g} mM ligand range. A prior that "
+                    f"tight pins the latent axis and leaves NUTS walking a ridge; "
+                    f"use 'auto' (the replicate-row spread) or a larger number"
+                )
+                raise EnspireInputError(msg)
     return sigma
+
+
+def missing_x_sigma_message(
+    method_name: str,
+    x_sigma: str | None,
+    is_ph: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+    name: object,
+    temp: object,
+) -> str:
+    """Say precisely why a whole-spectrum posterior has no axis scale.
+
+    Three causes used to share one sentence - "requires a pH titration and
+    resolvable x-sigma" - which read as though the plate were not a pH titration
+    even when it was, and gave no remedy. They need different answers: pass
+    ``--x-sigma`` at all, use a method that fits a ligand axis, or supply a
+    number because ``auto`` had no replicate spread to measure (a note with one
+    well per pH has none, e.g. the A09 ``dilution3`` plate).
+    """
+    if x_sigma is None:
+        return (
+            f"--method {method_name} needs --x-sigma ('auto' or a titrant-axis "
+            "SD): the whole-spectrum posterior samples a latent axis"
+        )
+    if not is_ph:
+        return (
+            f"--method {method_name} fits a pH titration, and {name} at {temp} "
+            "is a ligand titration"
+        )
+    return (
+        f"--x-sigma auto could not be estimated for {name} at {temp}: the note "
+        "needs two index columns with two or more replicate wells to measure "
+        "the axis spread. Pass a number instead (e.g. --x-sigma 0.1 pH)"
+    )
+
+
+def x_sigma_per_well(
+    x: ArrayF, sigma: float, *, model: str | None = None
+) -> float | ArrayF:
+    """Per-well prior SD on the latent axis.
+
+    A pipette dispenses a *volume*, so the concentration error of a serial
+    dilution is proportional to the volume, not constant: the ladder
+    0/5/10/20/40/80/200/500/1000 mM is prepared by pipetting
+    0/1/2/4/8/16/40/100/200 uL of a 1 M stock into 200 uL, and at a 1 %
+    volumetric CV the implied Cl SD runs 0.05 to 10 mM - a 200-fold spread
+    that one scalar ``--x-sigma`` cannot express. Treating it as constant is
+    wrong in both directions: a scale wide enough for the 1000 mM well is
+    200x too wide for the 5 mM one, and one tight enough for the dilute end
+    is 200x too tight at the top.
+
+    Parameters
+    ----------
+    x : ArrayF
+        Recorded titrant value per well, in the axis's own units.
+    sigma : float
+        The resolved ``--x-sigma``. ``auto``/a number is used as given.
+    model : str | None
+        ``None`` or ``"constant"`` returns a scalar (the historical behaviour,
+        and the right choice for a pH axis where the electrode error is
+        absolute). ``"proportional"`` returns ``sigma * x`` per well.
+
+    Returns
+    -------
+    float | ArrayF
+        ``sigma`` itself for a constant model, else an array per well. A well
+        recorded at zero keeps a small absolute floor: a proportional error
+        vanishes there, which would pin that well instead of letting the
+        blank's own uncertainty show.
+
+    Raises
+    ------
+    EnspireInputError
+        For a ``model`` other than ``"constant"``, ``"proportional"`` or ``None``.
+
+    """
+    import numpy as np  # ruff: ignore[import-outside-top-level]  - local: keep the module import-light
+
+    xa = np.asarray(x, dtype=np.float64)
+    if model is None or model == "constant":
+        return sigma
+    if model != "proportional":
+        msg = f"unknown x_sigma model {model!r}; use 'constant' or 'proportional'"
+        raise EnspireInputError(msg)
+    sd = np.abs(sigma) * np.abs(xa)
+    # a proportional SD is zero at the blank; give it the same floor the
+    # smallest non-zero well would have, so the zero point is not pinned
+    positive = sd[sd > 0]
+    floor = float(positive.min()) if positive.size else X_SIGMA_MIN_PH
+    return np.asarray(np.maximum(sd, floor), dtype=np.float64)

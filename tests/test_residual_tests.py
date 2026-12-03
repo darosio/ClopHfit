@@ -269,3 +269,53 @@ def test_runs_test_null_predicts_fitted_residuals() -> None:
     wave_row = residual_tests(wave, params, n_mc=499).to_dict(orient="index")["1"]
     assert wave_row["runs"] < wave_row["runs_expected_fit"]
     assert wave_row["runs_p_fit"] < 0.01
+
+
+def test_reduced_chi2_rejects_a_wrong_scale_in_both_directions() -> None:
+    """chi2/nu is the scale test every structure test rests on.
+
+    Exact by construction for a Gaussian likelihood, so no Monte Carlo: white
+    residuals at the right scale sit near 1, and a factor-5 overestimate of the
+    noise shows up as chi2/nu near 25 with p ~ 0.
+    """
+    import numpy as np  # ruff: ignore[import-outside-top-level]
+
+    from clophfit.fitting.residual_tests import reduced_chi2  # ruff: ignore[import-outside-top-level]
+
+    rng = np.random.default_rng(3)
+    z = rng.normal(0.0, 1.0, 2000)
+    ok = reduced_chi2(z, 4)
+    assert 0.85 < ok["chi2_per_dof"] < 1.15, ok
+    assert ok["p"] > 1e-3
+    wide = reduced_chi2(z * 5.0, 4)
+    assert wide["chi2_per_dof"] > 20
+    assert wide["p"] < 1e-12
+    tight = reduced_chi2(z * 0.2, 4)
+    assert tight["p"] < 1e-12
+
+
+def test_ljung_box_finds_the_correlation_a_spectrum_carries() -> None:
+    """The test Durbin-Watson only approximates, with a p-value and a lag profile.
+
+    A whole-spectrum residual is correlated over several wavelengths, not just
+    the adjacent one: DW sees only lag 1 and cannot say how far the correlation
+    reaches. AR(1) noise with rho = 0.7 must be rejected at any sane level, and
+    the lag of the largest rho must be 1.
+    """
+    import numpy as np  # ruff: ignore[import-outside-top-level]
+
+    from clophfit.fitting.residual_tests import ljung_box  # ruff: ignore[import-outside-top-level]
+
+    rng = np.random.default_rng(5)
+    white = ljung_box(rng.normal(0.0, 1.0, 5000), max_lag=10)
+    assert white["p"] > 1e-3, white
+    rho = 0.7
+    eps = rng.normal(0.0, np.sqrt(1 - rho**2), 5000)
+    ar = np.empty(5000)
+    ar[0] = rng.normal()
+    for i in range(1, 5000):
+        ar[i] = rho * ar[i - 1] + eps[i]
+    got = ljung_box(ar, max_lag=10)
+    assert got["p"] < 1e-20, got
+    assert got["argmax_lag"] == 1.0
+    assert got["max_abs_rho"] > 0.6

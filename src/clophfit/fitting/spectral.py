@@ -118,6 +118,10 @@ class SpectralFit:
         Per label, the per-well root-mean-square residual trace across
         wavelengths, ``R_s(w) = sqrt(mean_lambda E_s(lambda, w)**2)``, shape
         ``(n_wells,)``.
+    sigma : dict[str, float]
+        Per label, the residual scale the fit used, so a consumer can standardize
+        ``residuals`` (``z = E_s / sigma_s``) and run the tests in
+        :mod:`clophfit.fitting.residual_tests` on it.
     se_boot : float
         Well-cluster bootstrap standard error of K (resampling entire wells
         with all their scans and wavelengths kept together; ``nan`` when
@@ -143,6 +147,7 @@ class SpectralFit:
     """Wells kept by the well screen, all True when it was off."""
     residuals: dict[str, ArrayF]
     well_rms: dict[str, ArrayF]
+    sigma: dict[str, float]
     se_boot: float = np.nan
     ci_boot: tuple[float, float] = (np.nan, np.nan)
 
@@ -1513,6 +1518,7 @@ def fit_spectra_global(  # ruff: ignore[too-many-arguments]
         well_scale=scale,
         kept=kept,
         residuals=resid_by_label,
+        sigma=dict(zip(labels, sigma, strict=True)),
         well_rms=well_rms_by_label,
         se_boot=se_boot,
         ci_boot=ci_boot,

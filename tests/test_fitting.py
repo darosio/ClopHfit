@@ -229,6 +229,22 @@ def test_fit_binding_insufficient_data() -> None:
         fit_binding_glob(ds)
 
 
+def test_fit_binding_on_an_empty_label_raises_insufficient_data() -> None:
+    """An empty label is a fit with nothing to fit, not an IndexError.
+
+    A band whose window does not overlap the export's wavelengths comes back
+    all-NaN, the screen drops every point, and the start values used to be read
+    with ``da.y[0]`` before the point count was checked. On the A09
+    ``dilution3`` plate (P6, eight wells, one pH each) that surfaced as
+    ``IndexError: index 0 is out of bounds for axis 0 with size 0`` and a full
+    traceback instead of the documented ``InsufficientDataError`` that the band
+    runner turns into a dropped row.
+    """
+    ds = Dataset({"empty": DataArray(np.array([]), np.array([]))}, is_ph=True)
+    with pytest.raises(InsufficientDataError):
+        fit_binding_glob(ds)
+
+
 ###############################################################################
 # Tests for Weighting
 ###############################################################################

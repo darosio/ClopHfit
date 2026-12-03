@@ -15,7 +15,7 @@ from clophfit.prenspire import (
     Note,
 )
 from clophfit.prenspire.provenance import write_provenance
-from clophfit.prenspire.spectral import (
+from clophfit.prenspire.spectral_run import (
     fit_titrations_spectral,
 )
 

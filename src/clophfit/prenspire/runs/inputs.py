@@ -15,8 +15,9 @@ from clophfit.prenspire import (
     bands as bands_module,
     merge_enspire_files,
 )
-from clophfit.prenspire.spectral import (
+from clophfit.prenspire.spectral_run import (
     isosbestic_by_group,
+    parse_isosbestic_reference,
     plate_isosbestic,
     sample_spectra,
 )
@@ -172,13 +173,15 @@ def write_isosbestic_table(
         )
         # sample_spectra drops blank plate rows, so the crossing is located on
         # the axis it returns rather than on the note's
-        lam_iso = (
-            plate_isosbestic(
+        lam_iso: float | None
+        if isinstance(isosbestic, str) and ":" in isosbestic:
+            _selector, lam_iso = parse_isosbestic_reference(isosbestic)
+        elif isinstance(isosbestic, str):
+            lam_iso = plate_isosbestic(
                 spectra, used_x, x_min=bands_module.PH_ACID_END if is_ph else None
             )
-            if isinstance(isosbestic, str)
-            else isosbestic
-        )
+        else:
+            lam_iso = isosbestic
         rows.append({
             "sample": name,
             "temp": temp,

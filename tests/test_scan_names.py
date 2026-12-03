@@ -16,7 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from clophfit.prenspire import EnspireFile
-from clophfit.prenspire.spectral import scan_name
+from clophfit.prenspire.spectral_run import scan_name
 
 DATA = Path(__file__).parent / "EnSpire"
 

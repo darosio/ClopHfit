@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -16,17 +16,28 @@ from clophfit.fitting.spectral import (
     observed_fraction,
     observed_fraction_from_species,
 )
+from clophfit.prenspire.plot_style import (
+    cl_colors,
+    displayed_cl,
+    ligand_grid,
+    style_ligand_axis,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from pathlib import Path
 
+    from matplotlib.backends.backend_pdf import PdfPages
+
     from clophfit.clophfit_types import ArrayF
+    from clophfit.prenspire.spectral_run import FitPanel
 
 
 #: Above this titrant value the axis is a concentration, not a pH; used only to
 #: label a panel, never to fit.
 _MAX_PH = 20.0
+#: Below this a reference value counts as zero and is not divided by.
+_TINY = 1e-12
 #: Shortest wavelength the crossing search in a panel accepts [nm]; the protein
 #: band below it does not titrate and would supply a crossing of its own.
 _CHROMOPHORE_MIN = 400.0
@@ -46,7 +57,37 @@ _SCAN_MARKERS = ("s", "^", "D", "v")
 _OBS_DRAWS = 150
 
 
-def plot_global_panels(  # ruff: ignore[too-many-arguments, too-many-statements]
+def _plain_log_label(value: float, _position: str | None) -> str:
+    """Label a log-axis tick as a plain decimal (100000, 12.75; never 1e+05)."""
+    if value == 0:
+        return "0"
+    if value >= 1 and value == int(value):
+        return str(int(value))
+    return f"{value:.4f}".rstrip("0").rstrip(".")
+
+
+#: A K range wider than this ratio (more than one decade) earns a log axis.
+_K_LOG_RATIO = 10.0
+#: Fewer than this many positive K values gives no usable range to judge.
+_K_MIN_POINTS = 2
+#: Standardized-residual cut marked on the quantile panel; 3 is the band a normal
+#: interval assumes, and the fraction beyond it is what the panel reports.
+_Z_CUT = 3.0
+#: Smallest sample that can carry a sample skewness or excess kurtosis.
+_MIN_SKEW_POINTS = 3
+_MIN_KURTOSIS_POINTS = 4
+
+
+def _k_scale(values: ArrayF) -> str:
+    """Log for K only when it spans >1 decade; narrow ranges read better linear."""
+    vals = np.asarray(values, dtype=np.float64)
+    vals = vals[np.isfinite(vals) & (vals > 0)]
+    if vals.size < _K_MIN_POINTS:
+        return "linear"
+    return "log" if float(vals.max() / vals.min()) > _K_LOG_RATIO else "linear"
+
+
+def plot_global_panels(  # ruff: ignore[too-many-arguments, too-many-statements, complex-structure, too-many-branches]
     path: Path,
     spectra: Mapping[str, tuple[Any, Any]],
     x: ArrayF,
@@ -105,7 +146,7 @@ def plot_global_panels(  # ruff: ignore[too-many-arguments, too-many-statements]
     """
     import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
     from matplotlib import colormaps  # ruff: ignore[import-outside-top-level]
-    from matplotlib.colors import Normalize  # ruff: ignore[import-outside-top-level]
+    from matplotlib.colors import BoundaryNorm, ListedColormap, Normalize  # ruff: ignore[import-outside-top-level]
 
     # a scan with no signal above the buffer (the 420 nm emission of some 2013
     # exports) cannot carry a crossing, a species pair or a fraction: drawing it
@@ -146,7 +187,7 @@ def plot_global_panels(  # ruff: ignore[too-many-arguments, too-many-statements]
     grid = (
         np.linspace(float(np.nanmin(x)) - 0.2, float(np.nanmax(x)) + 0.2, 200)
         if is_ph
-        else np.logspace(np.log10(0.5), np.log10(float(np.nanmax(x)) * 1.3), 200)
+        else ligand_grid(x)
     )
 
     def curve(k: float) -> ArrayF:
@@ -164,10 +205,22 @@ def plot_global_panels(  # ruff: ignore[too-many-arguments, too-many-statements]
         squeeze=False,
         constrained_layout=True,
     )
-    cmap, norm = (
-        colormaps["coolwarm_r"],
-        Normalize(float(np.nanmin(x)), float(np.nanmax(x))),
-    )
+    if is_ph:
+        cmap = colormaps["coolwarm_r"]
+        norm = Normalize(float(np.nanmin(x)), float(np.nanmax(x)))
+        sample_colors = [cmap(norm(value)) for value in x]
+        scalar = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
+        cbar_label = "pH"
+    else:
+        levels = np.unique(x)
+        palette = cl_colors(levels)
+        color_by_level = dict(zip(levels.tolist(), palette, strict=True))
+        sample_colors = [color_by_level[value] for value in x]
+        cmap = ListedColormap([color_by_level[value] for value in levels])
+        norm = BoundaryNorm(np.arange(levels.size + 1) - 0.5, cmap.N)
+        scalar = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
+        scalar.set_array([])
+        cbar_label = "Cl (mM)"
     for col, label in enumerate(scans):
         lam, y = spectra[label]
         lam = np.asarray(lam, dtype=np.float64)
@@ -200,7 +253,7 @@ def plot_global_panels(  # ruff: ignore[too-many-arguments, too-many-statements]
         m = float(peaks[label]) if peaks is not None and label in peaks else 1.0
         ax = axes[0][col]
         for i in range(ya.shape[1]):
-            ax.plot(lam, m * ya[:, i], color=cmap(norm(x[i])), lw=0.9, alpha=0.45)
+            ax.plot(lam, m * ya[:, i], color=sample_colors[i], lw=0.9, alpha=0.45)
             ax.plot(lam, m * model[:, i], color="k", lw=0.6, ls="--", alpha=0.35)
         ax.plot(lam, m * species[0], color="#2a6f97", lw=2.0, label=basic_label)
         ax.plot(
@@ -243,16 +296,27 @@ def plot_global_panels(  # ruff: ignore[too-many-arguments, too-many-statements]
         fit, {label: spectra[label] for label in scans}, is_ph=is_ph
     )
     if obs is not None:
-        axf.plot(
-            x,
-            obs,
-            "o",
-            ms=3.2,
-            mec="none",
-            color="#2a6f97",
-            alpha=0.8,
-            label="observed, one per well (all scans)",
-        )
+        if is_ph:
+            axf.plot(
+                x,
+                obs,
+                "o",
+                ms=3.2,
+                mec="none",
+                color="#2a6f97",
+                alpha=0.8,
+                label="observed, one per well (all scans)",
+            )
+        else:
+            axf.scatter(
+                displayed_cl(x),
+                obs,
+                s=11,
+                c=sample_colors,
+                edgecolors="none",
+                alpha=0.8,
+                label="observed, one per well (all scans)",
+            )
     band = 1.96 * fit.se
     axf.fill_between(
         grid,
@@ -267,21 +331,532 @@ def plot_global_panels(  # ruff: ignore[too-many-arguments, too-many-statements]
     if is_ph:
         axf.set_xlabel("pH")
     else:
-        axf.set_xscale("log")
+        style_ligand_axis(axf)
         axf.set_xlabel("titrant")
     axf.set_ylabel(frac_ylabel)
     axf.set_title(frac_title, fontsize=9.5, loc="left")
     axf.legend(fontsize=7, frameon=False)
-    fig.colorbar(
-        plt.cm.ScalarMappable(norm=norm, cmap=cmap),
+    colorbar = fig.colorbar(
+        scalar,
         ax=[axes[0][c] for c in range(len(scans))],
         fraction=0.02,
         pad=0.01,
-        label="pH",
+        label=cbar_label,
     )
+    if not is_ph:
+        colorbar.set_ticks(np.arange(levels.size).tolist())
+        colorbar.set_ticklabels([f"{value:g}" for value in levels])
     fig.suptitle(title, fontsize=10, x=0.01, ha="left")
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, bbox_inches="tight")
+    plt.close(fig)
+    return path
+
+
+def plot_residual_panels(  # ruff: ignore[too-many-arguments, too-many-statements]
+    path: Path,
+    spectra: Mapping[str, tuple[Any, Any]],
+    fit: SpectralFit,
+    wells: Sequence[str],
+    x: ArrayF,
+    *,
+    title: str,
+) -> Path:
+    """Draw what the whole-spectrum fit left behind, per scan.
+
+    Three questions the fit's K does not answer on its own: where the residual
+    sits (a heatmap over wavelength and well), whether its distribution is the
+    Gaussian the standard errors assume (histogram and normal quantile plot), and
+    how large it is relative to each scan's own signal. Every panel is the
+    standardized residual ``E(lambda, w) / rms_scan``, so the rows are comparable
+    and the +-3 band is the one an interval assumes.
+
+    Wavelengths within a spectrum are correlated and the wells share a plate, so
+    the distribution panels are descriptive: they say how far the residuals are
+    from normal, not that an independence test on them would be valid.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the figure (``.pdf`` or ``.png``, by suffix).
+    spectra : Mapping[str, tuple[Any, Any]]
+        The scans the fit consumed, as ``sample_spectra`` returned them.
+    fit : SpectralFit
+        The fit on exactly those spectra.
+    wells : Sequence[str]
+        Well label per column of every scan's residual matrix.
+    x : ArrayF
+        Titrant value per well, for the per-well panel's ordering.
+    title : str
+        Panel title, usually "<sample> at <temperature>".
+
+    Returns
+    -------
+    Path
+        The path of the figure that was written.
+    """
+    import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
+    from matplotlib import colormaps  # ruff: ignore[import-outside-top-level]
+    from matplotlib.colors import Normalize  # ruff: ignore[import-outside-top-level]
+
+    scans = [name for name in spectra if name in fit.residuals]
+    if not scans:
+        return path
+    xa = np.asarray(x, dtype=np.float64)
+    order = np.argsort(xa)
+    fig, axes = plt.subplots(
+        3,
+        len(scans),
+        figsize=(4.3 * len(scans), 9.6),
+        squeeze=False,
+        constrained_layout=True,
+    )
+    cmap = colormaps["coolwarm"]
+    norm = Normalize(-3.0, 3.0)
+    for col, scan in enumerate(scans):
+        lam, y = spectra[scan]
+        lam = np.asarray(lam, dtype=np.float64)
+        resid = np.asarray(fit.residuals[scan], dtype=np.float64)
+        sigma = float(fit.rms[scan])
+        z = resid / sigma if sigma > 0 else resid
+        zz = z[:, order]
+        ax = axes[0][col]
+        mesh = ax.pcolormesh(
+            lam,
+            np.arange(zz.shape[1]),
+            np.ma.masked_invalid(zz.T),
+            cmap=cmap,
+            norm=norm,
+            shading="nearest",
+        )
+        tick = np.unique(
+            np.linspace(0, zz.shape[1] - 1, min(8, zz.shape[1])).astype(int)
+        )
+        ax.set_yticks(tick)
+        ax.set_yticklabels([str(wells[order[i]]) for i in tick], fontsize=7)
+        ax.set_xlabel("wavelength (nm)")
+        ax.set_ylabel("well, in titrant order")
+        sig_rms = float(np.sqrt(np.mean(np.asarray(y, dtype=np.float64) ** 2)))
+        rel = sigma / sig_rms if sig_rms > 0 else float("nan")
+        ax.set_title(
+            f"{scan}: rms {sigma:.3g} ({100 * rel:.1f} % of signal)",
+            fontsize=9,
+            loc="left",
+        )
+        axf = axes[1][col]
+        flat = z.ravel()
+        flat = flat[np.isfinite(flat)]
+        axf.hist(flat, bins=60, density=True, color="#2a6f97", alpha=0.7)
+        grid = np.linspace(-4, 4, 400)
+        axf.plot(
+            grid,
+            np.exp(-0.5 * grid**2) / np.sqrt(2 * np.pi),
+            "k--",
+            lw=1.0,
+            label="N(0, 1)",
+        )
+        axf.set_xlim(-4, 4)
+        axf.set_xlabel("standardized residual")
+        axf.set_ylabel("density")
+        axf.set_title(
+            f"sd {np.std(flat, ddof=1):.2f}  skew {_skew(flat):+.2f}  "
+            f"exkurt {_excess_kurtosis(flat):+.2f}",
+            fontsize=8.5,
+            loc="left",
+        )
+        axf.legend(fontsize=7, frameon=False)
+        axq = axes[2][col]
+        q = np.sort(flat)
+        n = q.size
+        theo = np.sqrt(2) * _erfinv(2 * (np.arange(1, n + 1) - 0.5) / n - 1)
+        axq.plot(theo, q, ".", ms=2.5, color="#d1495b")
+        lim = float(np.nanmax(np.abs(q))) if q.size else 3.0
+        lim = max(3.0, min(lim, 8.0))
+        axq.plot([-lim, lim], [-lim, lim], "k--", lw=0.9)
+        axq.set_xlim(-lim, lim)
+        axq.set_ylim(-lim, lim)
+        axq.set_xlabel("normal quantile")
+        axq.set_ylabel("residual quantile")
+        frac = float(np.mean(np.abs(flat) > _Z_CUT)) if flat.size else float("nan")
+        axq.set_title(
+            f"|z| > 3 in {100 * frac:.1f} % of points", fontsize=8.5, loc="left"
+        )
+    colorbar = fig.colorbar(
+        mesh, ax=[axes[0][c] for c in range(len(scans))], fraction=0.03, pad=0.01
+    )
+    colorbar.set_label("standardized residual")
+    fig.suptitle(
+        f"{title}: residuals of a {fit.n_wells}-well fit (descriptive; "
+        "wavelengths are correlated)",
+        fontsize=10,
+        x=0.01,
+        ha="left",
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, bbox_inches="tight")
+    plt.close(fig)
+    return path
+
+
+def _skew(values: ArrayF) -> float:
+    """Sample skewness, zero for a degenerate sample."""
+    v = np.asarray(values, dtype=np.float64)
+    if v.size < _MIN_SKEW_POINTS:
+        return 0.0
+    sd = v.std(ddof=1)
+    return 0.0 if sd == 0 else float(np.mean(((v - v.mean()) / sd) ** 3))
+
+
+def _excess_kurtosis(values: ArrayF) -> float:
+    """Sample excess kurtosis, zero for a degenerate sample."""
+    v = np.asarray(values, dtype=np.float64)
+    if v.size < _MIN_KURTOSIS_POINTS:
+        return 0.0
+    sd = v.std(ddof=1)
+    return 0.0 if sd == 0 else float(np.mean(((v - v.mean()) / sd) ** 4) - 3.0)
+
+
+def _erfinv(y: ArrayF) -> ArrayF:
+    """Inverse error function, vectorized and dependency-free."""
+    from scipy.special import erfinv  # ruff: ignore[import-outside-top-level]
+
+    return np.asarray(erfinv(np.asarray(y, dtype=np.float64)), dtype=np.float64)
+
+
+def plot_global_temperature_panels(  # ruff: ignore[complex-structure, too-many-arguments, too-many-branches, too-many-statements]
+    path: Path,
+    groups: Sequence[FitPanel],
+    *,
+    pdf: PdfPages | None = None,
+    thermodynamics: Mapping[str, Any] | None = None,
+    posterior_k: Mapping[str, ArrayF] | None = None,
+    posterior_x: Mapping[str, ArrayF] | None = None,
+    posterior_x_span: Mapping[str, ArrayF] | None = None,
+    interval_label: str = "jackknife",
+    correct_loading: bool = False,
+) -> Path:
+    """Draw temperature rows, with optional shared thermodynamics and posterior."""
+    import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
+    from matplotlib import gridspec  # ruff: ignore[import-outside-top-level]
+    from matplotlib.colors import BoundaryNorm, ListedColormap  # ruff: ignore[import-outside-top-level]
+    from matplotlib.ticker import FuncFormatter  # ruff: ignore[import-outside-top-level]
+
+    drawable: list[tuple[Any, list[str], bool]] = []
+    for group in groups:
+        spectra = group.spectra
+        tops = {
+            scan: float(np.nanmax(np.abs(np.asarray(values, dtype=np.float64))))
+            for scan, (_lam, values) in spectra.items()
+            if scan in group.fit.species
+        }
+        topmost = max(tops.values(), default=0.0)
+        scans = [
+            scan
+            for scan in spectra
+            if scan in group.fit.species and topmost > 0 and tops[scan] > 0.05 * topmost
+        ]
+        if scans:
+            drawable.append((group, scans, float(np.nanmax(group.x)) < _MAX_PH))
+    if not drawable:
+        return path
+
+    columns = max(len(scans) for _group, scans, _is_ph in drawable) + 1
+    stacked = thermodynamics is not None and posterior_k is not None
+    extra = int(thermodynamics is not None or posterior_k is not None)
+    fig = plt.figure(
+        figsize=(4.0 * columns + 3.0 * extra, 3.6 * len(drawable)),
+        constrained_layout=True,
+    )
+    layout = fig.add_gridspec(
+        len(drawable),
+        columns + extra,
+        width_ratios=(*([1.0] * columns), *([0.85] * extra)),
+    )
+    axes = np.array([
+        [fig.add_subplot(layout[row, col]) for col in range(columns)]
+        for row in range(len(drawable))
+    ])
+    thermo_ax = None
+    posterior_ax = None
+    if extra:
+        # The side column is always split so a lone panel keeps the same
+        # half-height as the stacked van't Hoff / posterior layout.
+        side = gridspec.GridSpecFromSubplotSpec(4, 1, subplot_spec=layout[:, columns])
+        if stacked:
+            thermo_ax = fig.add_subplot(side[0:2])
+            posterior_ax = fig.add_subplot(side[2:4])
+        elif thermodynamics is not None:
+            thermo_ax = fig.add_subplot(side[1:3])
+        else:
+            posterior_ax = fig.add_subplot(side[1:3])
+    for row, (group, scans, is_ph) in enumerate(drawable):
+        x = np.asarray(group.x, dtype=np.float64)
+        fit = group.fit
+        ax_row = axes[row]
+        f_acid = 1.0 / (1.0 + 10.0 ** (x - fit.K)) if is_ph else x / (x + fit.K)
+        grid = (
+            np.linspace(float(np.nanmin(x)) - 0.2, float(np.nanmax(x)) + 0.2, 200)
+            if is_ph
+            else ligand_grid(x)
+        )
+
+        def fraction(
+            k: float,
+            *,
+            grid: ArrayF = grid,
+            is_ph: bool = is_ph,
+            hill: float = fit.hill,
+        ) -> ArrayF:
+            if is_ph:
+                ratio = 10.0 ** (grid - k)
+                return ratio / (1.0 + ratio)
+            ligand = np.power(np.maximum(grid, 0.0), hill)
+            return np.asarray(ligand / (ligand + k**hill), dtype=np.float64)
+
+        if is_ph:
+            color_by_well = ["#4c72b0"] * len(x)
+            scalar = None
+        else:
+            levels = np.unique(x)
+            level_colors = cl_colors(levels)
+            color_map = dict(zip(levels.tolist(), level_colors, strict=True))
+            color_by_well = [color_map[value] for value in x]
+            cmap = ListedColormap(level_colors)
+            norm = BoundaryNorm(np.arange(levels.size + 1) - 0.5, cmap.N)
+            scalar = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
+            scalar.set_array([])
+
+        for col, scan in enumerate(scans):
+            ax = ax_row[col]
+            lam, observed = group.spectra[scan]
+            lam = np.asarray(lam, dtype=np.float64)
+            observed = np.asarray(observed, dtype=np.float64)
+            species = np.asarray(fit.species[scan], dtype=np.float64)
+            scale = (
+                float(group.peaks[scan])
+                if group.peaks is not None and scan in group.peaks
+                else 1.0
+            )
+            model = np.asarray(fit.well_scale)[None, :] * (
+                (1.0 - f_acid)[None, :] * species[0][:, None]
+                + f_acid[None, :] * species[1][:, None]
+            )
+            # Each well carries its own protein amount, and `model` applies it
+            # while `observed` is the raw measurement. Drawing both raw makes a
+            # well that holds more protein look like a well at a different pH:
+            # on E08 the loading spans 0.67-1.12, so two wells differ by 1.67x
+            # in every curve regardless of titrant. Dividing the observation by
+            # the same scale puts the two on one footing, which is what makes
+            # the crossing read as one point instead of a smear.
+            well_scale = np.asarray(fit.well_scale, dtype=np.float64)
+            normalise = bool(correct_loading) and well_scale.size == observed.shape[1]
+            for well in range(observed.shape[1]):
+                shown = observed[:, well]
+                if normalise:
+                    shown /= well_scale[well]
+                ax.plot(
+                    lam,
+                    scale * shown,
+                    color=color_by_well[well],
+                    lw=0.8,
+                    alpha=0.35,
+                )
+                drawn_model = model[:, well].copy()
+                if normalise:
+                    # the model already carries the well scale; dividing it too
+                    # puts the dashed curve on the same footing as the solid
+                    drawn_model /= well_scale[well]
+                ax.plot(lam, scale * drawn_model, "k--", lw=0.45, alpha=0.25)
+            ax.plot(lam, scale * species[0], color="#2a6f97", lw=1.8, label="free")
+            ax.plot(lam, scale * species[1], color="#d1495b", lw=1.8, label="bound")
+            # the crossing of the two species spectra is the isosbestic point:
+            # at that wavelength every well reads the same whatever its titrant,
+            # which is what makes it usable as a per-well reference. Located per
+            # temperature, because it moves with the spectra.
+            crossing = species_crossing(lam, scale * species[0], scale * species[1])
+            if crossing is not None:
+                ax.axvline(crossing, color="k", lw=0.7, ls=":")
+                ax.annotate(
+                    f"{crossing:.1f} nm",
+                    (crossing, 1.0),
+                    xycoords=("data", "axes fraction"),
+                    xytext=(3, -10),
+                    textcoords="offset points",
+                    fontsize=6.5,
+                    rotation=90,
+                    va="top",
+                )
+            temp = group.title.rsplit(" at ", 1)[-1]
+            title = f"{temp} °C: {scan}"
+            if crossing is not None:
+                title += f" (isosbestic {crossing:.1f} nm)"
+            ax.set_title(title, loc="left", fontsize=9)
+            ax.set_xlabel("wavelength (nm)")
+            ax.set_ylabel("Fluorescence (a.u.)")
+            ax.legend(fontsize=6.5, frameon=False, loc="upper left")
+
+        if not is_ph and scalar is not None:
+            cbar = fig.colorbar(
+                scalar,
+                ax=list(ax_row[: len(scans)]),
+                fraction=0.02,
+                pad=0.01,
+                label="Cl (mM)",
+            )
+            cbar.set_ticks(np.arange(levels.size).tolist())
+            cbar.set_ticklabels([f"{value:g}" for value in levels])
+        for ax in ax_row[len(scans) : columns - 1]:
+            ax.set_visible(False)
+
+        axf = ax_row[-1]
+        observed_fraction_values = observed_fraction(
+            fit, {scan: group.spectra[scan] for scan in scans}, is_ph=is_ph
+        )
+        # Where the fit carried a posterior, the panel reports *it*: the LM
+        # jackknife it is otherwise drawn from is a different estimate, and on a
+        # pooled-axis run the note's pH is not even the axis the fit used.
+        temp_key = group.title.rsplit(" at ", 1)[-1]
+        post_k = None if posterior_k is None else posterior_k.get(temp_key)
+        post_x = None if posterior_x is None else posterior_x.get(temp_key)
+        if post_k is not None:
+            fit = replace(
+                fit,
+                K=float(np.median(post_k)),
+                se=float((np.quantile(post_k, 0.97) - np.quantile(post_k, 0.03)) / 2.0),
+            )
+        if observed_fraction_values is not None:
+            if is_ph:
+                span = (
+                    None if posterior_x_span is None else posterior_x_span.get(temp_key)
+                )
+                if span is not None and np.size(span):
+                    # the latent pH is inferred, so a well's position on this
+                    # axis is itself uncertain: show that interval instead of
+                    # pinning each well to a median it does not have
+                    axf.errorbar(
+                        x if post_x is None else post_x,
+                        observed_fraction_values,
+                        xerr=np.asarray(span),
+                        fmt="o",
+                        ms=3,
+                        color="#2a6f97",
+                        ecolor="#a9c4dd",
+                        elinewidth=1.0,
+                        capsize=1.5,
+                    )
+                else:
+                    axf.plot(
+                        x if post_x is None else post_x,
+                        observed_fraction_values,
+                        "o",
+                        color="#2a6f97",
+                        ms=3,
+                    )
+            else:
+                axf.scatter(
+                    displayed_cl(x),
+                    observed_fraction_values,
+                    c=color_by_well,
+                    s=14,
+                    edgecolors="none",
+                )
+        interval = 1.96 * fit.se
+        axf.fill_between(
+            grid,
+            fraction(fit.K + interval),
+            fraction(fit.K - interval),
+            color="#d1495b",
+            alpha=0.18,
+            lw=0,
+            label=(
+                f"K {fit.K:.3f} +/- {interval:.3f} "
+                f"({'94% posterior' if post_k is not None else interval_label})"
+            ),
+        )
+        axf.plot(grid, fraction(fit.K), color="#d1495b", lw=1.5, label="fitted curve")
+        if not is_ph:
+            style_ligand_axis(axf)
+            axf.set_xlabel("Cl (mM)")
+        else:
+            axf.set_xlabel("pH")
+        axf.set_ylabel(
+            "fraction of bound state" if not is_ph else "fraction of basic state"
+        )
+        axf.set_title(
+            "per-well fraction" if post_x is None else "per-well fraction, pooled axis",
+            loc="left",
+            fontsize=9,
+        )
+        axf.legend(fontsize=6.5, frameon=False)
+
+    sample_name = drawable[0][0].title.rsplit(" at ", 1)[0]
+    if thermodynamics is not None and thermo_ax is not None:
+        temps = list(thermodynamics["temps"])
+        constants = np.asarray(thermodynamics["constants"], dtype=np.float64)
+        errors = np.asarray(thermodynamics["errors"], dtype=np.float64)
+        inv = np.asarray([1000.0 / (float(t) + 273.15) for t in temps])
+        is_ph = bool(thermodynamics["is_ph"])
+        a = float(thermodynamics["a"])
+        b = float(thermodynamics["b"])
+        center = float(thermodynamics["inverse_temperature_center"])
+        yerr = errors
+        if "lower_errors" in thermodynamics and "upper_errors" in thermodynamics:
+            yerr = np.vstack([
+                np.asarray(thermodynamics["lower_errors"], dtype=np.float64),
+                np.asarray(thermodynamics["upper_errors"], dtype=np.float64),
+            ])
+        thermo_ax.errorbar(inv, constants, yerr=yerr, fmt="o", color="k")
+        line = np.linspace(float(inv.min()), float(inv.max()), 100)
+        value = a + b * (line - center)
+        thermo_ax.plot(line, value if is_ph else 10.0**value, "-k", lw=1)
+        thermo_ax.set_title("van't Hoff")
+        thermo_ax.set_xlabel("1000 / T (1/K)")
+        thermo_ax.set_ylabel("pKa" if is_ph else "Kd (mM)")
+        if not is_ph and _k_scale(constants) == "log":
+            thermo_ax.set_yscale("log")
+            thermo_ax.yaxis.set_major_formatter(FuncFormatter(_plain_log_label))
+        interval = thermodynamics.get("enthalpy_interval")
+        enthalpy = float(thermodynamics["enthalpy"])
+        if interval is not None:
+            low, high = interval
+            thermo_ax.text(
+                0.04,
+                0.96,
+                f"ΔH {enthalpy:.1f} [{low:.1f}, {high:.1f}] kJ/mol",
+                transform=thermo_ax.transAxes,
+                va="top",
+                fontsize=8,
+            )
+        else:
+            thermo_ax.text(
+                0.04,
+                0.96,
+                f"ΔH {enthalpy:.1f} kJ/mol",
+                transform=thermo_ax.transAxes,
+                va="top",
+                fontsize=8,
+            )
+    if posterior_k is not None and posterior_ax is not None:
+        temps = sorted(posterior_k)
+        samples = {
+            t: np.asarray(posterior_k[t], dtype=np.float64).ravel() for t in temps
+        }
+        n_draw = min(v.size for v in samples.values())
+        _draw_kd_posteriors(
+            posterior_ax,
+            np.stack([samples[t][:n_draw] for t in temps], axis=1),
+            temps,
+            alpha=0.55,
+            stacked=True,
+            density=True,
+        )
+    fig.suptitle(sample_name, fontsize=11, x=0.01, ha="left")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if pdf is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(path, bbox_inches="tight")
+    else:
+        pdf.savefig(fig, bbox_inches="tight")  # type: ignore[no-untyped-call]
     plt.close(fig)
     return path
 
@@ -381,22 +956,12 @@ def _titrant_grid(x: ArrayF, *, is_ph: bool, n: int = 200) -> ArrayF:
     """
     if is_ph:
         return np.linspace(float(np.nanmin(x)) - 0.2, float(np.nanmax(x)) + 0.2, n)
-    positive = x[x > 0]
-    low = max(float(np.nanmin(positive)) / 50.0, 1e-3)
-    # a chloride ladder starts at a genuine zero, which a log axis cannot draw;
-    # the panel uses a symlog axis (see _ligand_scale) and the curve starts at 0
-    return np.concatenate([[0.0], np.geomspace(low, float(np.nanmax(x)) * 3.0, n)])
+    return ligand_grid(x, n=n)
 
 
 def _ligand_scale(ax: Any) -> None:  # ruff: ignore[any-type]
-    """Log axis for a ligand titration that still shows the zero-concentration well.
-
-    These ladders start at a real 0 mM, which a log axis silently drops - and that
-    well is the one that pins the free plateau, so it must stay visible. symlog
-    with a 1 mM linear region draws 0 at 0 and keeps the decades above it.
-    """
-    ax.set_xscale("symlog", linthresh=1.0)
-    ax.set_xlim(left=-0.5)
+    """Log axis for a ligand titration, with true zero displayed at 0.5 mM."""
+    style_ligand_axis(ax)
 
 
 def _fraction_legend(ax: Any, scans: Sequence[str]) -> None:  # ruff: ignore[any-type]
@@ -448,7 +1013,7 @@ def _fraction_title(stem: str, *, is_ph: bool, n_states: int) -> str:
     return f"{stem}: {kind}{suffix}"
 
 
-def _species_crossing(lam: ArrayF, basic: ArrayF, acid: ArrayF) -> float | None:
+def species_crossing(lam: ArrayF, basic: ArrayF, acid: ArrayF) -> float | None:
     """Wavelength [nm] where the two species spectra cross, or ``None``.
 
     The highest crossing above the chromophore region, i.e. the isosbestic
@@ -602,7 +1167,7 @@ def _draw_group(  # ruff: ignore[complex-structure, too-many-branches, too-many-
     """Fill one group's row of panels: scans, two fractions, latent axis, K."""
     import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
     from matplotlib import colormaps  # ruff: ignore[import-outside-top-level]
-    from matplotlib.colors import Normalize  # ruff: ignore[import-outside-top-level]
+    from matplotlib.colors import BoundaryNorm, ListedColormap, Normalize  # ruff: ignore[import-outside-top-level]
 
     is_ph = bool(group.is_ph)
     xname = "pH" if is_ph else "titrant"
@@ -633,8 +1198,22 @@ def _draw_group(  # ruff: ignore[complex-structure, too-many-branches, too-many-
             e_hi.setdefault(scan, {})[state] = hi
     rows = [str(well)[0] for well in group.wells]
     palette = _row_palette(rows)
-    cmap = colormaps["coolwarm_r"]
-    norm = Normalize(float(np.nanmin(x_med)), float(np.nanmax(x_med)))
+    if is_ph:
+        cmap = colormaps["coolwarm_r"]
+        norm = Normalize(float(np.nanmin(x_med)), float(np.nanmax(x_med)))
+        spectral_colors = [cmap(norm(value)) for value in x_med]
+        scalar = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
+        cbar_label = f"latent {xname}"
+    else:
+        levels = np.unique(group.x_note)
+        level_colors = cl_colors(levels)
+        color_by_level = dict(zip(levels.tolist(), level_colors, strict=True))
+        spectral_colors = [color_by_level[value] for value in group.x_note]
+        cmap = ListedColormap(level_colors)
+        norm = BoundaryNorm(np.arange(levels.size + 1) - 0.5, cmap.N)
+        scalar = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
+        scalar.set_array([])
+        cbar_label = "Cl (mM)"
     k_med = float(np.median(k_draws))
     # observed fraction of every well: its own spectra unmixed against a thinned
     # set of posterior species draws, so the marker carries the unmixing's own
@@ -676,7 +1255,7 @@ def _draw_group(  # ruff: ignore[complex-structure, too-many-branches, too-many-
             ax.plot(
                 wavelengths,
                 m * meas[:, i],
-                color=cmap(norm(x_med[i])),
+                color=spectral_colors[i],
                 lw=0.8,
                 alpha=0.4,
             )
@@ -697,7 +1276,7 @@ def _draw_group(  # ruff: ignore[complex-structure, too-many-branches, too-many-
                 alpha=0.15,
                 lw=0,
             )
-        crossing = _species_crossing(wavelengths, e_med[scan][0], e_med[scan][1])
+        crossing = species_crossing(wavelengths, e_med[scan][0], e_med[scan][1])
         if crossing is not None:
             ax.axvline(crossing, color="k", lw=0.7, ls=":")
             ax.annotate(
@@ -710,16 +1289,17 @@ def _draw_group(  # ruff: ignore[complex-structure, too-many-branches, too-many-
                 rotation=90,
                 va="top",
             )
-        ax.set_title(f"{scan}: {n_wells} wells", fontsize=9, loc="left")
+        prefix = f"{group.label}, " if col == 0 else ""
+        ax.set_title(f"{prefix}{scan}: {n_wells} wells", fontsize=9, loc="left")
         ax.set_xlabel("wavelength (nm)")
         ax.set_ylabel("signal" if group.peaks is None else "Fluorescence (a.u.)")
         ax.legend(fontsize=6.5, frameon=False, loc="upper left")
     plt.colorbar(
-        plt.cm.ScalarMappable(norm=norm, cmap=cmap),
+        scalar,
         ax=list(ax_row[:n_scans]),
         fraction=0.02,
         pad=0.01,
-        label=f"latent {xname}",
+        label=cbar_label,
     )
 
     # --- fraction per well: shared across the scans, and each scan on its own --
@@ -751,8 +1331,9 @@ def _draw_group(  # ruff: ignore[complex-structure, too-many-branches, too-many-
     # between the tick and the marker is the axis correction the posterior asked
     # for, drawn rather than applied
     note_x = np.asarray(group.x_note, dtype=np.float64)
+    note_plot_x = note_x if is_ph else displayed_cl(note_x)
     ax.plot(
-        note_x,
+        note_plot_x,
         f_obs_med,
         "|",
         ms=4.6,
@@ -763,7 +1344,7 @@ def _draw_group(  # ruff: ignore[complex-structure, too-many-branches, too-many-
     )
     for i in range(n_wells):
         ax.plot(
-            [note_x[i], x_med[i]],
+            [note_plot_x[i], x_med[i]],
             [f_obs_med[i], f_obs_med[i]],
             color="0.75",
             lw=0.5,
@@ -812,21 +1393,1011 @@ def _draw_group(  # ruff: ignore[complex-structure, too-many-branches, too-many-
         _ligand_scale(ax)
     _fraction_legend(ax, scans)
 
-    # --- K posterior
-
     # --- K posterior ----------------------------------------------------------
     ax = ax_row[n_scans + 1]
-    k_lo, k_hi = (float(v) for v in _band(k_draws)[1:])
     rhat = _trace_stat(group.trace, "rhat")
     ess = _trace_stat(group.trace, "ess")
-    ax.hist(k_draws, bins=35, color="0.72")
-    ax.axvline(k_med, color="black", lw=1)
-    ax.axvspan(k_lo, k_hi, color="orange", alpha=0.25)
-    title = f"K {k_med:.3f} [{k_lo:.3f}, {k_hi:.3f}]"
-    if rhat is not None and ess is not None:
-        title += f"\nR-hat {rhat:.3f}, ESS {ess:.0f}"
-    ax.set_title(title, fontsize=9, loc="left")
-    ax.set_xlabel("pKa" if is_ph else "Kd")
-    ax.set_ylabel("draw count")
+    _draw_k_histogram(
+        ax,
+        k_draws,
+        label="pKa" if is_ph else "Kd",
+        diagnostics=None
+        if rhat is None or ess is None
+        else {"R-hat": (rhat, ".3f"), "ESS": (ess, ".0f")},
+    )
     ax.set_box_aspect(1)
     ax.set_anchor("C")  # square and centred in its (narrower) column
+
+
+def plot_quench_panels(  # ruff: ignore[too-many-arguments, too-many-statements]
+    path: Path,
+    *,
+    title: str,
+    conc: ArrayF,
+    protein: np.ndarray,
+    q_obs: np.ndarray,
+    kd: np.ndarray,
+    x_true: np.ndarray,
+    sigma_protein: np.ndarray,
+    u_vol: ArrayF,
+    wells: Sequence[str] = (),
+    background: np.ndarray | None = None,
+    per_channel: np.ndarray | None = None,
+) -> Path:
+    """Draw what the chloride quenching fit found, and what it did not.
+
+    Four panels answer the questions a single Kd does not:
+
+    - the ladder: the observed unquenched fraction per well against chloride,
+      over the posterior's curve with its 94 % band. Points off the curve are
+      wells whose chloride or protein the model had to move.
+    - protein loading: the posterior relative protein factor per well, with the
+      zero-chloride controls highlighted. Their spread *is* ``sigma_protein``:
+      three wells inform it, so it is reported with an interval, not as a
+      number.
+    - chloride: how far each well's latent concentration moved from nominal,
+      against the volumetric uncertainty the caller supplied. A shift much
+      larger than ``u_vol`` means the model is using the axis to absorb a
+      misfit rather than to describe a real pipetting error.
+    - residuals: the standardized residual of the two measured channels against
+      chloride, so a systematic shape (a saturating top, a compressed bottom)
+      shows up where the quench curve cannot hide it.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the figure.
+    title : str
+        Panel title, usually "<sample> at <temperature>".
+    conc : ArrayF
+        ``(n_conc,)`` nominal chloride, mM.
+    protein : np.ndarray
+        ``(n_draw, n_conc, n_rep)`` relative protein factor draws.
+    q_obs : np.ndarray
+        ``(n_conc, n_rep)`` observed unquenched fraction, per well.
+    kd : np.ndarray
+        ``(n_draw,)`` dissociation constant draws, mM.
+    x_true : np.ndarray
+        ``(n_draw, n_conc, n_rep)`` latent chloride draws.
+    sigma_protein : np.ndarray
+        ``(n_draw,)`` protein-spread draws.
+    u_vol : ArrayF
+        ``(n_conc,)`` volumetric SD the fit was given, mM.
+    wells : Sequence[str]
+        Well label per (condition, replicate) slot, so the residual panel can
+        name the wells that sit off the line rather than only marking them.
+    background : np.ndarray | None
+        ``(n_draw,)`` channel background the fit inferred, so the residual can
+        be taken against a model carrying the same offset the observations do.
+        ``None`` treats the background as zero.
+    per_channel : np.ndarray | None
+        ``(n_channel, n_conc, n_rep)`` fraction from each channel on its own.
+        Shown as a second residual panel: the channels have different
+        backgrounds and amplitudes, so a mean ratio can sit off the curve for
+        reasons no single ``q`` describes, and the per-channel view is what
+        says whether the fit is wrong or the diagnostic is.
+
+    Returns
+    -------
+    Path
+        The path of the figure that was written.
+    """
+    import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
+
+    fig, axes = plt.subplots(2, 2, figsize=(12.0, 8.0), constrained_layout=True)
+    ladder_ax, protein_ax, conc_ax, resid_ax = axes.ravel()
+    n_conc, n_rep = q_obs.shape
+    grid = np.logspace(np.log10(max(conc[1], 1e-3) / 3), np.log10(conc[-1] * 1.5), 200)
+    med_kd = float(np.median(kd))
+    curves = med_kd / (med_kd + grid)
+    lo, hi = np.quantile(
+        kd[:, None] / (kd[:, None] + grid[None, :]), [0.03, 0.97], axis=0
+    )
+    ladder_ax.fill_between(grid, lo, hi, color="C0", alpha=0.15, lw=0)
+    ladder_ax.plot(grid, curves, "-C0", lw=1.4, label="posterior median")
+    # a ragged ladder has fewer wells at some conditions, and a padded slot is
+    # NaN: plot only the cells that were measured
+    for i, c in enumerate(conc[1:]):
+        live = np.isfinite(q_obs[i + 1])
+        if live.any():
+            ladder_ax.plot(
+                np.full(int(live.sum()), displayed_cl(np.array([c]))[0]),
+                q_obs[i + 1][live],
+                "o",
+                ms=5,
+                color="C1",
+                alpha=0.85,
+            )
+    ctrl_live = np.isfinite(q_obs[0])
+    ladder_ax.plot(
+        np.full(int(ctrl_live.sum()), displayed_cl(np.array([conc[0]]))[0]),
+        q_obs[0][ctrl_live],
+        "o",
+        ms=5,
+        color="C2",
+        label="zero-Cl control",
+    )
+    ladder_ax.plot([], [], "o", color="C1", label="ladder wells")
+    # zero has no place on a log axis: draw it at the shared display position
+    # (0.5) so the controls sit on the curve, as every other chloride figure does
+    style_ligand_axis(ladder_ax)
+    ladder_ax.set_xlabel("chloride (mM)")
+    ladder_ax.set_ylabel("unquenched fraction")
+    ladder_ax.set_title(
+        f"Kd {med_kd:.2f} mM, 94% [{np.quantile(kd, 0.03):.2f}, "
+        f"{np.quantile(kd, 0.97):.2f}]"
+    )
+    ladder_ax.legend(fontsize=8)
+
+    med_p = np.median(protein, axis=0)
+    plo, phi = np.quantile(protein, [0.03, 0.97], axis=0)
+    xpos = np.arange(n_conc * n_rep)
+    flat_med = med_p.ravel()
+    flat_lo, flat_hi = plo.ravel(), phi.ravel()
+    # The controls are the *live* cells of the zero-chloride condition, not the
+    # first n_rep slots: a ragged ladder has a hole in that row, and padding can
+    # sit anywhere in it. `ctrl_mask` is the only definition that survives both.
+    ctrl_mask = np.zeros(flat_med.size, dtype=bool)
+    ctrl_mask[:n_rep] = np.isfinite(q_obs[0])
+    colours = ["C2" if c else "C0" for c in ctrl_mask]
+    protein_ax.errorbar(
+        xpos,
+        flat_med,
+        yerr=np.vstack([flat_med - flat_lo, flat_hi - flat_med]),
+        fmt="o",
+        ms=4,
+        capsize=1.5,
+        ls="none",
+        ecolor="0.6",
+    )
+    protein_ax.scatter(xpos, flat_med, c=colours, s=22, zorder=3)
+    protein_ax.axhline(1.0, color="0.5", lw=0.8, ls="--")
+    # the controls' own spread is the estimate, so mark it around the mean of
+    # the zero-chloride factors that exist rather than leaving the reader to
+    # eyeball them - and at the same wells the green markers name
+    ctrl = flat_med[ctrl_mask]
+    protein_ax.axhspan(
+        ctrl.mean() * np.exp(-float(np.std(np.log(ctrl)))),
+        ctrl.mean() * np.exp(float(np.std(np.log(ctrl)))),
+        color="C2",
+        alpha=0.10,
+        lw=0,
+        label=f"control spread ({ctrl.size} well{'' if ctrl.size == 1 else 's'})",
+    )
+    protein_ax.legend(fontsize=8)
+    sig = float(np.median(sigma_protein))
+    protein_ax.set_xlabel("well (zero-Cl controls first, green)")
+    protein_ax.set_ylabel("relative protein factor")
+    protein_ax.set_title(
+        f"protein loading: sigma = {sig:.4f} "
+        f"({100 * sig:.1f} % CV), 94% "
+        f"[{np.quantile(sigma_protein, 0.03):.4f}, "
+        f"{np.quantile(sigma_protein, 0.97):.4f}]"
+    )
+
+    shift = (np.median(x_true, axis=0) - conc[:, None]).ravel()
+    nominal = np.repeat(conc, n_rep)
+    # the uncertainty is per condition, so draw it as a band, not one slab:
+    # u_vol spans two orders of magnitude across a dilution ladder
+    band_u = np.repeat(np.asarray(u_vol, dtype=float), n_rep)
+    draw_x = np.maximum(nominal, conc[1] / 10)
+    order = np.argsort(draw_x)
+    conc_ax.fill_between(
+        draw_x[order],
+        -band_u[order],
+        band_u[order],
+        color="0.85",
+        alpha=0.7,
+        label="supplied u_vol",
+    )
+    conc_ax.axhline(0.0, color="0.5", lw=0.8)
+    conc_ax.scatter(draw_x, shift, s=24, color="C3", zorder=3)
+    floor = float(np.max(u_vol[1:])) if u_vol.size > 1 else float(np.max(u_vol))
+    conc_ax.set_xscale("log")
+    conc_ax.set_xlabel("nominal chloride (mM); the blank is drawn at the axis floor")
+    conc_ax.set_ylabel("latent - nominal (mM)")
+    conc_ax.set_title(
+        f"chloride: max |shift| {np.max(np.abs(shift)):.2f} mM "
+        f"against a {floor:.2f} mM uncertainty"
+    )
+    conc_ax.legend(fontsize=8)
+
+    # Compare like with like. `q_obs` is a ratio of raw amplitudes, so it still
+    # carries the plate background: at saturation it tends to b/S0 rather than
+    # zero - about 0.05 on this plate - and the whole curve sits above the
+    # background-free model by an amount that grows as the signal falls. Taking
+    # that difference would book a systematic offset as model error at every
+    # well, every point positive and the rms meaningless.
+    #
+    # The model's own background is in the trace, so the fitted *amplitude* is
+    # what to normalise: (q * A + b) / (A + b), the same construction the
+    # observation is built from.
+    kd_med = float(np.median(kd))
+    x_med = np.median(x_true, axis=0)
+    fitted_q = kd_med / (kd_med + x_med)
+    # the model's amplitude is per channel and its background per channel; the
+    # observation is a channel mean ratio, so the two are folded into one
+    # scalar offset per well: b over the mean signal the well would have at
+    # zero chloride
+    if background is not None and np.size(background):
+        bg_med = float(np.median(background))
+        amp_med = float(np.median(protein))
+        denom = amp_med + bg_med
+        frac_bg = bg_med / (denom if abs(denom) > _TINY else 1.0)
+    else:
+        frac_bg = 0.0
+    model_q = fitted_q * (1.0 - frac_bg) + frac_bg
+    resid = q_obs - model_q
+    for j, c in enumerate(conc[1:]):
+        live = np.isfinite(resid[j + 1])
+        if live.any():
+            resid_ax.plot(
+                np.full(int(live.sum()), displayed_cl(np.array([c]))[0]),
+                resid[j + 1][live],
+                "o",
+                ms=5,
+                color="C4",
+            )
+    resid_ax.plot(
+        np.full(int(np.isfinite(resid[0]).sum()), displayed_cl(np.array([conc[0]]))[0]),
+        np.asarray(resid[0])[np.isfinite(resid[0])],
+        "o",
+        ms=5,
+        color="C2",
+    )
+    if per_channel is not None:
+        # each channel against the same curve: where they separate, the single
+        # mean ratio is what is off, not the model
+        for k in range(per_channel.shape[0]):
+            resid_ax.plot(
+                displayed_cl(np.repeat(conc, n_rep)),
+                (per_channel[k] - model_q).ravel(),
+                "s",
+                mfc="none",
+                mec=f"C{k}",
+                ms=3.5,
+                mew=0.5,
+                ls="none",
+                alpha=0.7,
+                label=f"channel {k}",
+            )
+    resid_ax.axhline(0.0, color="0.5", lw=0.8)
+    resid_ax.axhspan(-0.02, 0.02, color="0.85", alpha=0.6)
+    # label the wells that sit off the line, so a panel can be acted on: an
+    # unlabelled point says a well is wrong but not which one
+    flat_resid = resid.ravel()
+    flat_conc = np.repeat(conc, n_rep)
+    flat_wells = list(wells) if wells else [""] * n_conc * n_rep
+    finite = np.isfinite(flat_resid)
+    worst = np.argsort(-np.abs(np.where(finite, flat_resid, 0.0)))[:4]
+    # replicate wells share a chloride value, so their labels would land on top
+    # of each other: alternate the vertical offset by position within the group
+    seen_at: dict[float, int] = {}
+    for j in worst:
+        if not finite[j] or not flat_wells[j]:
+            continue
+        level = float(flat_conc[j])
+        rank = seen_at.get(level, 0)
+        seen_at[level] = rank + 1
+        resid_ax.annotate(
+            flat_wells[j],
+            (displayed_cl(np.array([level]))[0], flat_resid[j]),
+            textcoords="offset points",
+            xytext=(5, 4 + 9 * rank),
+            fontsize=6.5,
+            color="0.25",
+        )
+    style_ligand_axis(resid_ax)
+    resid_ax.set_xlabel("chloride (mM)")
+    resid_ax.set_ylabel("observed - fitted unquenched fraction")
+    rms = float(np.sqrt(np.nanmean(resid**2)))
+    resid_ax.set_title(f"residual: rms {rms:.4f}, worst wells labelled")
+    if per_channel is not None:
+        resid_ax.legend(fontsize=6, loc="upper right", ncol=2)
+    fig.suptitle(f"{title}: chloride quenching")
+    fig.savefig(path, bbox_inches="tight")
+    plt.close(fig)
+    return path
+
+
+def plot_quench_summary(  # ruff: ignore[too-many-arguments]
+    path: Path,
+    *,
+    title: str,
+    conc: ArrayF,
+    q_obs: np.ndarray,
+    kd: np.ndarray,
+    sigma_protein: np.ndarray,
+    spectra: Mapping[str, tuple[Any, Any]] | None = None,
+    wells: Sequence[str] = (),
+    x_true: np.ndarray | None = None,
+    per_channel: np.ndarray | None = None,
+    diagnostics: Mapping[str, float] | None = None,
+    pdf: PdfPages | None = None,
+    row: int = 0,
+    n_rows: int = 1,
+) -> Path:
+    """Draw one sample's quenching fit in the layout of the whole-spectrum figure.
+
+    One row per (sample, temperature), left to right:
+
+    * one panel per scan - every well's measured spectrum, coloured by plate
+      row, so the windows the amplitudes were read from are visible;
+    * **titration** - every well's observed unquenched fraction under the
+      posterior-median curve and its 94 % band, coloured by plate row. Each
+      well is drawn at its own latent chloride with that value's 94 %
+      interval, and the note's recorded value is a tick at the same fraction
+      joined by a hairline: the length of that hairline is the axis correction
+      the posterior asked for - which is the per-condition chloride posterior,
+      in the panel where it matters rather than in one of its own. When the fit
+      used more than one channel, the fraction each channel gives alone is an
+      open marker: where those separate, the well's shared fraction is not
+      corroborated;
+    * **Kd posterior** - histogram, median, 94 % interval and the sampler's
+      diagnostics, exactly as the whole-spectrum figure's last panel.
+
+    Protein loading is left to :func:`plot_quench_panels`, which reports it
+    with the rest of the fit's diagnostics; it is not repeated here.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the figure.
+    title : str
+        Panel group title, usually "<sample> at <temperature>".
+    conc : ArrayF
+        ``(n_conc,)`` nominal chloride, mM.
+    q_obs : np.ndarray
+        ``(n_conc, n_rep)`` observed unquenched fraction from the shared
+        channels, per well.
+    kd : np.ndarray
+        ``(n_draw,)`` dissociation constant draws, mM.
+    sigma_protein : np.ndarray
+        ``(n_draw,)`` protein-spread draws. Used for the panel title only.
+    spectra : Mapping[str, tuple[Any, Any]] | None
+        Scan name to ``(wavelength, values[n_lambda, n_well])``, already in the
+        ladder's well order.
+    wells : Sequence[str]
+        Well label per replicate, for the row colouring and the legend.
+    x_true : np.ndarray | None
+        ``(n_draw, n_conc, n_rep)`` latent chloride, for the horizontal
+        intervals and the axis-correction hairline.
+    per_channel : np.ndarray | None
+        ``(n_channel, n_conc, n_rep)`` fraction from each channel alone.
+    diagnostics : Mapping[str, float] | None
+        ``rhat``/``ess``-style numbers to print on the posterior panel.
+    pdf : PdfPages | None
+        An open writer to append to, so a note's samples share one file.
+    row : int
+        Which row of the figure this group occupies (temperatures stack).
+    n_rows : int
+        How many rows the figure has.
+
+    Returns
+    -------
+    Path
+        The path of the figure that was written.
+    """
+    import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
+
+    n_rep = q_obs.shape[1]
+    scans = list(spectra) if spectra else []
+    n_left = max(len(scans), 1)
+    fig = plt.figure(
+        figsize=(4.2 * (n_left + 2), 4.2 * n_rows), constrained_layout=True
+    )
+    gs = fig.add_gridspec(
+        n_rows, n_left + 2, width_ratios=(*([1.0] * n_left), 1.35, 0.85)
+    )
+    axes = [fig.add_subplot(gs[row, k]) for k in range(n_left + 2)]
+    spectrum_axes, ladder_ax, kd_ax = axes[:-2], axes[-2], axes[-1]
+
+    for ax, name in zip(spectrum_axes, scans, strict=False):
+        _draw_spectra(
+            ax,
+            {name: spectra[name]},  # type: ignore[index]
+            conc,
+            n_rep=n_rep,
+            title="",
+        )
+    if not scans:
+        spectrum_axes[0].axis("off")
+
+    _draw_titration(
+        ladder_ax,
+        conc,
+        q_obs,
+        kd,
+        x_true=x_true,
+        per_channel=per_channel,
+        wells=wells,
+        title=f"{title}, chloride: {n_rep} replicates",
+    )
+
+    med_kd = float(np.median(kd))
+    klo, khi = np.quantile(kd, [0.03, 0.97])
+    kd_ax.hist(kd, bins=40, color="0.72")
+    kd_ax.axvline(med_kd, color="k", lw=1)
+    kd_ax.axvspan(klo, khi, color="orange", alpha=0.25)
+    extra = ""
+    if diagnostics:
+        parts = [
+            f"{name} {value:.3f}" if "rhat" in name else f"{name} {value:.0f}"
+            for name, value in diagnostics.items()
+        ]
+        extra = "\n" + ", ".join(parts)
+    sig = float(np.median(sigma_protein))
+    kd_ax.set_title(
+        f"Kd {med_kd:.3f} [{klo:.3f}, {khi:.3f}]{extra}\n"
+        f"protein spread {sig:.4f} ({100 * sig:.1f} % CV)",
+        fontsize=9,
+    )
+    kd_ax.set_xlabel("Kd (mM)")
+    kd_ax.set_ylabel("draw count")
+
+    if pdf is None:
+        fig.savefig(path, bbox_inches="tight")
+    else:
+        pdf.savefig(fig, bbox_inches="tight")  # type: ignore[no-untyped-call]
+    plt.close(fig)
+    return path
+
+
+def plot_vanthoff_quench(  # ruff: ignore[too-many-arguments]
+    path: Path,
+    *,
+    title: str,
+    conc: ArrayF,
+    temps: Sequence[str],
+    q_obs: np.ndarray,
+    kd_t: np.ndarray,
+    enthalpy: np.ndarray,
+    entropy: np.ndarray,
+    a_draws: np.ndarray,
+    b_draws: np.ndarray,
+    sigma_protein: np.ndarray,
+    spectra: Mapping[str, tuple[Any, Any]] | None = None,
+    wells: Sequence[str] = (),
+    x_true: np.ndarray | None = None,
+    pdf: PdfPages | None = None,
+) -> Path:
+    """Draw a joint van't Hoff quenching fit: one row per temperature, plus dH.
+
+    The first columns are the scans, then one titration panel per temperature -
+    the wells at their own latent chloride under the curve of *that*
+    temperature's Kd, which is tied to the others by ``pKd(T) = A + B(1/T-m)``
+    - then the shared thermodynamic pair.
+
+    The van't Hoff panel is the point of the joint fit: each temperature's Kd
+    appears once, at its own ``1/T``, with the posterior median line and the
+    94 % band of the relation, so the reader sees directly whether the
+    temperatures separate at all. Two neighbouring temperatures whose
+    intervals overlap cannot measure an enthalpy, and the panel shows that
+    rather than asserting it.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the figure.
+    title : str
+        Figure title, usually the sample name.
+    conc : ArrayF
+        ``(n_conc,)`` nominal chloride, mM.
+    temps : Sequence[str]
+        Temperature label per row.
+    q_obs : np.ndarray
+        ``(n_temp, n_conc, n_rep)`` observed unquenched fraction.
+    kd_t : np.ndarray
+        ``(n_draw, n_temp)`` Kd draws.
+    enthalpy : np.ndarray
+        ``(n_draw,)`` enthalpy draws, J/mol.
+    entropy : np.ndarray
+        ``(n_draw,)`` entropy draws, J/mol/K.
+    a_draws : np.ndarray
+        ``(n_draw,)`` intercept of ``pKd = A + B (1/T - m)``, log10 units.
+    b_draws : np.ndarray
+        ``(n_draw,)`` slope of that line.
+    sigma_protein : np.ndarray
+        ``(n_draw,)`` protein-spread draws.
+    spectra : Mapping[str, tuple[Any, Any]] | None
+        Scan name to ``(wavelength, values)``.
+    wells : Sequence[str]
+        Well label per replicate.
+    x_true : np.ndarray | None
+        ``(n_draw, n_temp, n_conc, n_rep)`` latent chloride.
+    pdf : PdfPages | None
+        An open writer to append to.
+
+    Returns
+    -------
+    Path
+        The path of the figure that was written.
+    """
+    import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
+
+    n_temp = len(temps)
+    n_rep = q_obs.shape[2]
+    scans = list(spectra) if spectra else []
+    n_left = max(len(scans), 1)
+    fig = plt.figure(
+        figsize=(4.2 * (n_left + 3), 4.2 * n_temp), constrained_layout=True
+    )
+    # the scans, one titration column, then the van't Hoff panel above the Kd
+    # posteriors, as the whole-spectrum van't Hoff figure lays them out
+    gs = fig.add_gridspec(n_temp, n_left + 2)
+
+    for r in range(n_temp):
+        if scans:
+            for k, name in enumerate(scans):
+                _draw_spectra(
+                    fig.add_subplot(gs[r, k]),
+                    {name: spectra[name]},  # type: ignore[index]
+                    conc,
+                    n_rep=n_rep,
+                    title=f"{temps[r]} C",
+                )
+        else:
+            fig.add_subplot(gs[r, 0]).axis("off")
+        _draw_titration(
+            fig.add_subplot(gs[r, n_left]),
+            conc,
+            q_obs[r],
+            kd_t[:, r],
+            x_true=None if x_true is None else x_true[:, r],
+            per_channel=None,
+            wells=wells,
+            title=f"{temps[r]} C",
+        )
+
+    vh_ax = fig.add_subplot(gs[0, -1])
+    kelvin = np.array([float(t) + 273.15 for t in temps])
+    inv = 1.0 / kelvin
+    xs = inv * 1000.0
+    meds = np.array([float(np.median(kd_t[:, k])) for k in range(n_temp)])
+    qts = np.array([np.quantile(kd_t[:, k], [0.03, 0.97]) for k in range(n_temp)])
+    # K, not log K: the panel is read against the Kd values the table reports
+    # and the reference van't Hoff figure plots the same quantity
+    vh_ax.errorbar(
+        xs,
+        meds,
+        yerr=np.vstack([meds - qts[:, 0], qts[:, 1] - meds]),
+        fmt="o",
+        color="k",
+        capsize=2,
+        label="Kd per temperature",
+    )
+    m_inv = float(np.mean(inv))
+    span = max(inv.max() - inv.min(), 1e-6)
+    grid_ext = np.linspace(inv.min() - span, inv.max() + span, 100)
+    fitted = 10.0 ** (a_draws[:, None] + b_draws[:, None] * (grid_ext[None, :] - m_inv))
+    vh_ax.plot(grid_ext * 1000.0, np.median(fitted, axis=0), "-k", lw=1.0)
+    for k, t in enumerate(temps):
+        vh_ax.annotate(
+            f"{t} C",
+            (xs[k], meds[k]),
+            textcoords="offset points",
+            xytext=(6, 4),
+            fontsize=7,
+        )
+    dh_kj = enthalpy / 1000.0
+    vh_ax.set_xlabel("1000 / T  (1/K)")
+    vh_ax.set_ylabel("Kd (mM)")
+    # dH carries the title, as the whole-spectrum van't Hoff figure writes it:
+    # the enthalpy is the panel's answer, not an annotation beside the line
+    vh_ax.set_title(
+        f"van't Hoff\n\u0394H = {np.median(dh_kj):.1f} "
+        f"[{np.quantile(dh_kj, 0.03):.1f}, {np.quantile(dh_kj, 0.97):.1f}] kJ/mol",
+        fontsize=9,
+    )
+    vh_ax.text(
+        0.03,
+        0.05,
+        f"\u0394S {np.median(entropy):.0f} J/mol/K, "
+        f"protein spread {np.median(sigma_protein):.3f}",
+        transform=vh_ax.transAxes,
+        va="bottom",
+        ha="left",
+        fontsize=7,
+    )
+    kd_ax = fig.add_subplot(gs[1:, -1])
+    # Kd down the vertical axis, as the whole-spectrum van't Hoff figure has it:
+    # the reader compares a posterior against the line above without turning
+    # their head, and both axes carry the same quantity
+    _draw_kd_posteriors(kd_ax, kd_t, temps, alpha=0.55, density=True)
+    fig.suptitle(f"{title}: joint chloride quenching over temperature")
+    if pdf is None:
+        fig.savefig(path, bbox_inches="tight")
+    else:
+        pdf.savefig(fig, bbox_inches="tight")  # type: ignore[no-untyped-call]
+    plt.close(fig)
+    return path
+
+
+# --- building blocks shared by the quench figures ---------------------------
+#
+# plot_quench_summary and plot_vanthoff_quench draw the same three things - the
+# measured spectra, the titration with its per-well latent axis, and the Kd
+# posterior - so they take them from here rather than each carrying a copy.
+# The copies had already drifted once (a log axis in one and not the other).
+
+
+def _draw_spectra(
+    ax: object,
+    spectra: Mapping[str, tuple[Any, Any]],
+    conc: ArrayF,
+    *,
+    n_rep: int,
+    title: str,
+) -> None:
+    """Draw every well's measured scan, coloured by chloride level."""
+    colours = cl_colors(conc)
+    for name, (lam, values) in spectra.items():
+        lam_arr = np.asarray(lam, dtype=np.float64)
+        vals = np.asarray(values, dtype=np.float64)
+        for i in range(len(conc)):
+            for r in range(n_rep):
+                flat = i * n_rep + r
+                if flat >= vals.shape[1]:
+                    continue
+                ax.plot(  # type: ignore[attr-defined]
+                    lam_arr, vals[:, flat], color=colours[i], lw=0.65, alpha=0.8
+                )
+        for i in range(len(conc)):
+            ax.plot([], [], color=colours[i], lw=1.2, label=f"{conc[i]:g}")  # type: ignore[attr-defined]
+        ax.set_xlabel("wavelength (nm)")  # type: ignore[attr-defined]
+        ax.set_ylabel("fluorescence (a.u.)")  # type: ignore[attr-defined]
+        ax.set_title(f"{title}: {name}", fontsize=9)  # type: ignore[attr-defined]
+        ax.legend(fontsize=6, ncol=2, loc="upper right")  # type: ignore[attr-defined]
+
+
+def _draw_titration(  # ruff: ignore[too-many-arguments]
+    ax: object,
+    conc: ArrayF,
+    q_obs: np.ndarray,
+    kd: np.ndarray,
+    *,
+    x_true: np.ndarray | None,
+    per_channel: np.ndarray | None,
+    wells: Sequence[str],
+    title: str,
+    show_kd: bool = True,
+) -> None:
+    """Draw one temperature's wells against the posterior curve.
+
+    Each well sits at its own latent chloride with that value's 94 % interval
+    as a horizontal bar; the recorded value is a tick joined by a hairline, so
+    the bar length is the axis correction the posterior asked for.
+    """
+    n_conc, n_rep = q_obs.shape
+    colours = cl_colors(conc)
+    # one label per *replicate*, not per condition: `wells` is the flattened
+    # (condition, replicate) list, so the first n_rep entries are the plate rows
+    row_letters = (
+        [w[0] if w else "?" for w in wells[:n_rep]] if wells else ["?"] * n_rep
+    )
+    med_kd = float(np.median(kd))
+    grid = ligand_grid(conc)
+    lo, hi = np.quantile(
+        kd[:, None] / (kd[:, None] + grid[None, :]), [0.03, 0.97], axis=0
+    )
+    ax.fill_between(grid, lo, hi, color="C3", alpha=0.16, lw=0)  # type: ignore[attr-defined]
+    label = (
+        f"Kd {med_kd:.2f} [{np.quantile(kd, 0.03):.2f}, {np.quantile(kd, 0.97):.2f}]"
+        if show_kd
+        else "posterior median, 94 % band"
+    )
+    ax.plot(grid, med_kd / (med_kd + grid), "-C3", lw=1.3, label=label)  # type: ignore[attr-defined]
+    for i in range(n_conc):
+        shown = displayed_cl(np.full(n_rep, conc[i]))
+        # a padded cell has no measurement: drop it rather than drawing a point
+        live = np.isfinite(q_obs[i])
+        if not live.any():
+            continue
+        shown = shown[live]
+        err = None
+        if x_true is not None:
+            xl, xh = np.quantile(x_true[:, i, :], [0.03, 0.97], axis=0)
+            xl, xh = xl[live], xh[live]
+            err = np.vstack([np.maximum(shown - xl, 0), np.maximum(xh - shown, 0)])
+        ax.errorbar(  # type: ignore[attr-defined]
+            shown,
+            q_obs[i][live],
+            xerr=err,
+            fmt="o",
+            ms=4.5,
+            capsize=1.2,
+            ecolor=colours[i],
+            mfc=colours[i],
+            mec="0.25",
+            mew=0.4,
+            zorder=3,
+            label=f"row {row_letters[i]}"
+            if i < n_rep and row_letters[i] != "?"
+            else None,
+        )
+        ax.plot(shown, q_obs[i][live], "|", ms=9, color="0.25", mew=0.8)  # type: ignore[attr-defined]
+    if per_channel is not None:
+        for k in range(per_channel.shape[0]):
+            ax.plot(  # type: ignore[attr-defined]
+                displayed_cl(np.repeat(conc, n_rep)),
+                per_channel[k].ravel(),
+                "s",
+                mfc="none",
+                mec="0.45",
+                ms=4,
+                mew=0.5,
+                ls="none",
+                label=f"channel {k} only",
+            )
+    style_ligand_axis(ax)
+    ax.set_xlabel("latent chloride (mM, 94 % interval)")  # type: ignore[attr-defined]
+    ax.set_ylabel("unquenched fraction")  # type: ignore[attr-defined]
+    ax.set_title(title, fontsize=9)  # type: ignore[attr-defined]
+    ax.legend(fontsize=6.5, loc="best")  # type: ignore[attr-defined]
+
+
+def _draw_k_histogram(
+    ax: object,
+    k: np.ndarray,
+    *,
+    label: str,
+    diagnostics: Mapping[str, tuple[float, str]] | None = None,
+) -> None:
+    """Draw one parameter's posterior with its median, 94 % band and diagnostics.
+
+    The single-parameter view the whole-spectrum and quench figures both use:
+    where the posterior sits, how wide it is, and whether the sampler can be
+    trusted to have drawn it.
+
+    Parameters
+    ----------
+    ax : object
+        Axes to draw into.
+    k : np.ndarray
+        Draws of the parameter.
+    label : str
+        Axis label, e.g. ``pKa`` or ``Kd``.
+    diagnostics : Mapping[str, tuple[float, str]] | None
+        ``(value, format spec)`` per label to print, e.g.
+        ``{"R-hat": (1.019, ".3f"), "ESS": (257, ".0f")}``. Both the label and
+        the precision are the caller's: the same statistic is spelled and
+        rounded differently in a console line and a panel title, and the panel
+        must not silently rename or re-round it.
+    """
+    lo, hi = (float(v) for v in np.quantile(k, [0.03, 0.97]))
+    med = float(np.median(k))
+    ax.hist(k, bins=35, color="0.72")  # type: ignore[attr-defined]
+    ax.axvline(med, color="black", lw=1)  # type: ignore[attr-defined]
+    ax.axvspan(lo, hi, color="orange", alpha=0.25)  # type: ignore[attr-defined]
+    title = f"K {med:.3f} [{lo:.3f}, {hi:.3f}]"
+    if diagnostics:
+        parts = [
+            f"{name} {value:{spec}}" for name, (value, spec) in diagnostics.items()
+        ]
+        title += "\n" + ", ".join(parts)
+    ax.set_title(title, fontsize=9, loc="left")  # type: ignore[attr-defined]
+    ax.set_xlabel(label)  # type: ignore[attr-defined]
+    ax.set_ylabel("draw count")  # type: ignore[attr-defined]
+
+
+def _draw_kd_posteriors(  # ruff: ignore[too-many-arguments]
+    ax: object,
+    kd_t: np.ndarray,
+    temps: Sequence[str],
+    *,
+    ylim: tuple[float, float] | None = None,
+    alpha: float = 0.55,
+    stacked: bool = False,
+    density: bool = False,
+) -> None:
+    """Draw one Kd posterior per temperature as an overlapping stepped area.
+
+    K, not log K on the value axis: the panel is read against the Kd values the
+    table reports and against the van't Hoff line, which is linear in K. The
+    axis goes logarithmic only when the temperatures' Kd values span more than
+    a decade, where a linear axis would squash the smaller ones onto zero -
+    the same rule :func:`_k_scale` applies everywhere else.
+
+    The distributions are drawn as filled step areas overlapping one another,
+    not as grouped bars: the point is where two temperatures' Kd *distributions*
+    sit relative to each other, and an overlap is the honest picture of it.
+
+    Parameters
+    ----------
+    ax : object
+        Axes to draw into.
+    kd_t : np.ndarray
+        ``(n_draw, n_temp)`` Kd draws, mM.
+    temps : Sequence[str]
+        Temperature label per column. A ``"20.0"`` becomes ``"20.0 C"``.
+    ylim : tuple[float, float] | None
+        Shared vertical range, so this panel's Kd axis matches a van't Hoff
+        line drawn beside it.
+    alpha : float
+        Fill opacity, low enough to read the overlap.
+    stacked : bool
+        Draw the distributions as vertical, overlapping histograms on a
+        horizontal Kd axis instead of rotated ones. The temperature-tiled
+        whole-spectrum figure uses that orientation.
+    density : bool
+        Fill the histogram as solid bars rather than a stepped outline. The
+        outline of a sparse histogram reads as a staircase whose step width is
+        an artefact of the binning; solid bars read as a distribution, and at a
+        low alpha two overlapping temperatures still show where the bulk of
+        each lies.
+    """
+    colours = ["#7fa7cc", "#f0b27a", "#9ac48a", "#c39bd3"]
+    values = np.asarray(kd_t, dtype=np.float64)
+    lo_all = float(np.min(values))
+    hi_all = float(np.max(values))
+    pad = max((hi_all - lo_all) * 0.10, 1e-9)
+    # ~20 bins: enough to show the shape, coarse enough that a few hundred
+    # draws per temperature do not draw a comb
+    n_bins = 21 if density else 33
+    edges = np.linspace(lo_all - pad, hi_all + pad, n_bins)
+    for k in range(values.shape[1]):
+        label = f"{temps[k]} C"
+        counts, _ = np.histogram(values[:, k], bins=edges)
+        width = counts / counts.max() if counts.max() > 0 else counts
+        if density:
+            # solid bars on the same binning as the outline form, so the two
+            # temperatures are histograms of exactly the same bins
+            step_x = np.concatenate([[0.0], width])
+            step_x2 = np.concatenate([width, [0.0]])
+            colour = colours[k % len(colours)]
+            if stacked:
+                ax.fill_between(  # type: ignore[attr-defined]
+                    edges,
+                    step_x,
+                    step_x2,
+                    step="pre",
+                    color=colour,
+                    alpha=alpha,
+                    lw=0,
+                    label=label,
+                )
+            else:
+                ax.fill_betweenx(  # type: ignore[attr-defined]
+                    edges,
+                    step_x,
+                    step_x2,
+                    step="pre",
+                    color=colour,
+                    alpha=alpha,
+                    lw=0,
+                    label=label,
+                )
+            continue
+        step_x = np.concatenate([[0.0], width])
+        step_x2 = np.concatenate([width, [0.0]])
+        if stacked:
+            ax.fill_between(  # type: ignore[attr-defined]
+                edges,
+                step_x,
+                step_x2,
+                step="pre",
+                color=colours[k % len(colours)],
+                alpha=alpha,
+                lw=0,
+                label=label,
+            )
+        else:
+            ax.fill_betweenx(  # type: ignore[attr-defined]
+                edges,
+                step_x,
+                step_x2,
+                step="pre",
+                color=colours[k % len(colours)],
+                alpha=alpha,
+                lw=0,
+                label=label,
+            )
+    if stacked:
+        ax.set_xlabel("Kd (mM)")  # type: ignore[attr-defined]
+        ax.set_ylabel("draw count")  # type: ignore[attr-defined]
+        if _k_scale(values.ravel()) == "log":
+            from matplotlib.ticker import (  # ruff: ignore[import-outside-top-level]
+                FuncFormatter,
+            )
+
+            ax.set_xscale("log")  # type: ignore[attr-defined]
+            ax.xaxis.set_major_formatter(FuncFormatter(_plain_log_label))  # type: ignore[attr-defined]
+    else:
+        if ylim is not None:
+            ax.set_ylim(ylim)  # type: ignore[attr-defined]
+        ax.set_xlim(left=0.0)  # type: ignore[attr-defined]
+        ax.set_xlabel("draw count (normalized)")  # type: ignore[attr-defined]
+        ax.set_ylabel("Kd (mM)")  # type: ignore[attr-defined]
+    ax.set_title("K posterior", fontsize=9)  # type: ignore[attr-defined]
+    ax.legend(fontsize=7, loc="upper right", frameon=False)  # type: ignore[attr-defined]
+
+
+def plot_posterior_residuals(  # ruff: ignore[too-many-arguments]
+    path: Path,
+    *,
+    title: str,
+    spectra: Mapping[str, tuple[Any, Any]],
+    wells: Sequence[str],
+    trace: object,
+    is_ph: bool,
+) -> Path:
+    """Draw the residual a posterior leaves, per scan, against chloride or pH.
+
+    One panel per scan: the standardized residual of every well's measured
+    spectrum against the posterior-median model, with the median per condition
+    overlaid so a systematic shape - a compressed top, a well the model cannot
+    reach - is visible where the fit's single number cannot show it.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the figure.
+    title : str
+        Figure title, usually "<sample> at <temperature>".
+    spectra : Mapping[str, tuple[Any, Any]]
+        Scan name to ``(wavelength, values[n_lambda, n_well])``.
+    wells : Sequence[str]
+        Well label per column of every scan.
+    trace : object
+        The posterior; ``x_true``, the ``E{state}_`` spectra and ``amplitude``
+        are read from it.
+    is_ph : bool
+        pH titration (else a ligand one).
+
+
+    Returns
+    -------
+    Path
+        The path of the figure that was written.
+
+    Notes
+    -----
+    The residual is taken against the posterior *median* of every parameter,
+    which is what the fit's other figures show: it answers "how far is this
+    well from the line", not "what is the spread of the posterior predictive".
+    """
+    import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
+
+    post = trace.posterior  # type: ignore[attr-defined]
+    scans = [name for name in spectra if f"E0_{name}" in post]
+    if not scans:
+        scans = list(spectra)
+    n = max(len(scans), 1)
+    fig, axes = plt.subplots(
+        1, n, figsize=(4.6 * n, 3.8), squeeze=False, constrained_layout=True
+    )
+    x_med = np.median(np.asarray(post["x_true"].values).reshape(-1, len(wells)), axis=0)
+    amp = np.median(
+        np.asarray(post["amplitude"].values).reshape(-1, len(wells)), axis=0
+    )
+    k_draws = np.asarray(post["K"].values).reshape(-1)
+    k_med = float(np.median(k_draws))
+    for ax, name in zip(axes[0], scans, strict=False):
+        lam, values = spectra[name]
+        y = np.asarray(values, dtype=np.float64)
+        e0 = np.median(
+            np.asarray(post[f"E0_{name}"].values).reshape(-1, len(lam)), axis=0
+        )
+        e1 = np.median(
+            np.asarray(post[f"E1_{name}"].values).reshape(-1, len(lam)), axis=0
+        )
+        frac = (
+            1.0 / (1.0 + 10.0 ** (x_med - k_med)) if is_ph else x_med / (k_med + x_med)
+        )
+        shape = (1 - frac)[:, None] * e0[None, :] + frac[:, None] * e1[None, :]
+        model = amp[:, None] * shape  # (n_wells, n_lam)
+        resid = y.T - model
+        rms = float(np.sqrt(np.mean(resid**2))) or 1.0
+        z = resid / rms
+        for i in range(len(wells)):
+            ax.plot(np.asarray(lam), z[i], lw=0.5, alpha=0.35)
+        ax.plot(np.asarray(lam), np.median(z, axis=0), "-k", lw=1.2)
+        ax.axhline(0.0, color="0.5", lw=0.8)
+        ax.axhspan(-3.0, 3.0, color="0.85", alpha=0.5)
+        ax.set_xlabel("wavelength (nm)")
+        ax.set_ylabel("standardized residual")
+        ax.set_title(f"{name}: rms {rms:.4g}", fontsize=9)
+    fig.suptitle(f"{title}: posterior-median residuals")
+    fig.savefig(path, bbox_inches="tight")
+    plt.close(fig)
+    return path

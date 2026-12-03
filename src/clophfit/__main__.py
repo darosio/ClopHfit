@@ -35,6 +35,17 @@ if _pt_additions:
 # JAX_PLATFORM_NAME before invoking ppr.
 os.environ.setdefault("JAX_PLATFORM_NAME", "cpu")
 
+# Pin OpenBLAS to a few threads. The whole-spectrum Bayesian fits factorise
+# several 200-450 square matrices per leapfrog step, and OpenBLAS's default
+# (one thread per core, 32-64 here) thrashes on matrices that small: measured
+# on the A08 Cl plate, the marginal fitter's NUTS gradient takes 41.7 ms with
+# the default thread count against 18.9 ms at 1-8 threads, a 2.2x slowdown for
+# the whole run. NUTS is inherently serial, so the extra threads buy nothing.
+# nnls/lstsq on the plate-sized problems elsewhere are unaffected at either
+# count. Users can override by exporting the variable first.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
+os.environ.setdefault("OMP_NUM_THREADS", "4")
+
 from clophfit import (
     __enspire_out_dir__,
     __tecan_out_dir__,
@@ -66,8 +77,17 @@ from clophfit.prenspire.runs.common import (
 from clophfit.prenspire.runs.global_bayes import run_global_bayes
 from clophfit.prenspire.runs.global_fit import GlobalSummary, run_global
 from clophfit.prenspire.runs.inputs import prepare_inputs, write_isosbestic_table
+from clophfit.prenspire.runs.quench import (
+    run_quench_bayes,
+    run_vanthoff_quench_bayes,
+)
 from clophfit.prenspire.runs.svd import result_report, run_svd
-from clophfit.prenspire.runs.vanthoff import run_vanthoff, run_vanthoff_bayes
+from clophfit.prenspire.runs.vanthoff import run_vanthoff_band, run_vanthoff_bayes
+from clophfit.prenspire.runs.vanthoff_global import (
+    run_vanthoff_global,
+    run_vanthoff_global_bayes,
+)
+from clophfit.prenspire.spectral_run import parse_isosbestic_reference
 from clophfit.prtecan import McmcSpec, TecanConfig, Titration, calculate_conc
 from clophfit.prtecan.export import export_data_fit
 
@@ -739,28 +759,65 @@ def _dry_run_validation(inputs: _DryRunInputs) -> None:
     type=(str, int, int),
     help="Label and band interval (format: LABEL LOWER UPPER)",
 )
-@click.option("--method", type=click.Choice(["band", "svd", "both", "global", "global-bayes", "global-bayes-marginal", "vanthoff", "vanthoff-bayes", "bayes", "all"], case_sensitive=False), default="band", show_default=True, help="How spectra become one number per well. band averages named windows (anionic 480-495, neutral 395-410, emission 500-520) and lets them share K; svd projects whole spectra on their first principal component, as this command always did. Neither is uniformly more precise -- on replicate rows of one plate they trade places -- but band keeps plateaus in measured units, cross-checks its bands against each other, and names a readout that has stopped titrating. global (prototype) fits every wavelength of the excitation scan with one K, the two species spectra solved linearly and a per-well amplitude, with a jackknife error; it writes <stem>_K_global.csv and one <stem>_<sample>_<temp>_panels.pdf per group, plus <stem>_global_inspect.txt with --inspect. (The discarded wells stay in --global-qc and the K table, not the panel PDF.) global-bayes puts the same whole-spectrum model on a seeded NUTS posterior with a latent per-well titrant axis (--x-sigma required), reporting the K median and 94 % HDI in <stem>_K_global_bayes.csv, the latent axis in <stem>_x_global_bayes.csv and <stem>_global_bayes.pdf.  vanthoff fits every temperature of the note at once, tied by pKa(T) = dH/(2.303 R T) - dS/(2.303 R): the bands of all temperatures share one thermodynamic pair while plateaus stay free per band and temperature; pH plates fit pKa(T) (linear in 1/T), ligand plates pKd(T) - so Kd is exponential in 1/T and reported in the x units; needs at least two temperatures and writes <stem>_K_vanthoff.csv and <stem>_K_vanthoff.pdf (curves with the joint model, and the constant vs 1/T). vanthoff-bayes puts that same joint model on a seeded NUTS posterior: the shared thermodynamic pair and the per-band plateaus are sampled together, so dH and dS carry their own 94 % HDI instead of a propagated one; it writes <stem>_K_vanthoff_bayes.csv (K per temperature with hdi03/hdi97, r_hat and ess_bulk), <stem>_K_vanthoff_bayes.pdf (the joint model with its credible band, and the constant vs 1/T) and one <stem>_<sample>_vanthoff_bayes.nc trace per sample; --x-sigma adds the latent per-well titrant axis, as for the other Bayesian methods. bayes puts a seeded PyMC/NUTS posterior on the same corrected band readouts as band, combining the excitation and emission scans into one shared K, and reports the median and 94 % HDI (hdi03/hdi97, r_hat, ess_bulk) in <stem>_K_bayes.csv and <stem>_K_bayes.pdf: the successor of the legacy svd+emcee HDI - same Bayesian interval, stable readout, reproducible seed. both runs band and svd; all runs band, svd and global.")  # fmt: skip
-@click.option("--join", "joins", multiple=True, metavar="CSV:NOTE", help="Additional export:note pair to fit together with the first, for a titration split over several EnSpire files (e.g. 20 C in one export, 37 C in another, each with its own note). The exports must carry disjoint measurement labels; the notes are concatenated (each keeps its Temp) and written next to the outputs as <stem>_joined_note.csv, so nothing under data/ changes. --method vanthoff then fits one thermodynamic pair across every temperature.")  # fmt: skip
+@click.option(
+    "--method",
+    type=click.Choice(
+        [
+            "band",
+            "svd",
+            "both",
+            "global",
+            "global-bayes",
+            "global-bayes-marginal",
+            "vanthoff-band",
+            "vanthoff-bayes",
+            "vanthoff-global",
+            "vanthoff-global-bayes",
+            "quench-bayes",
+            "vanthoff-quench-bayes",
+            "bayes",
+            "all",
+        ],
+        case_sensitive=False,
+    ),
+    default="band",
+    show_default=True,
+    help=(
+        "Choose a band, single-temperature whole-spectrum, or joint van't Hoff fit. "
+        "vanthoff-band and vanthoff-bayes fit named spectral bands across temperatures. "
+        "vanthoff-global jointly fits raw spectra with shared thermodynamic parameters; "
+        "vanthoff-global-bayes samples the same raw-spectrum model and requires --x-sigma."
+    ),
+)
+@click.option("--join", "joins", multiple=True, metavar="CSV:NOTE", help="Additional export:note pair to fit together with the first, for a titration split over several EnSpire files. The exports must carry disjoint measurement labels; notes are concatenated with their Temp values and written next to the outputs as <stem>_joined_note.csv. Use a van't Hoff method to fit one thermodynamic relation across temperatures.")  # fmt: skip
 @click.option("--export", "export", type=click.Choice(["auto", "always", "never"], case_sensitive=False), default="auto", show_default=True, help="What to do with the per-measurement tables and figures written before the fit. auto (default) writes the canonical <export>_<label>.csv/json/png and rewrites one only when the export is newer than it, so calling several methods on one plate reuses the same files instead of piling up timestamped copies; always rewrites everything; never writes nothing and only fits.")  # fmt: skip
 @click.option("--buffer/--no-buffer", default=True, show_default=True, help="For --method band: subtract the buffer well of the same plate column. A row sitting at the instrument's floor is treated as buffer even when the note names it after the mutant.")  # fmt: skip
 @click.option("--screen", default=bands_module.DEFAULT_SCREEN, show_default=True, help="Point screen for --method band, as method:threshold:min_keep. 'studentized' takes a family-wise alpha and a Bonferroni-corrected Student-t cutoff; 'mad' takes a robust z. Pass 'none' to fit every point.")  # fmt: skip
 @click.option("--min-rho", default=0.8, show_default=True, help="For --method band: smallest |Spearman rho| between a band and the titrant, taken within each replicate row, for that band to carry K. A flat band has no K to give.")  # fmt: skip
 @click.option("--band-name", "band_names", multiple=True, type=click.Choice(["exc_anionic", "exc_neutral", "em_exc420", "em_exc278"]), help="Bands allowed into the shared K; repeatable. Default is the two direct readouts (exc_anionic + em_exc420); exc_neutral and em_exc278 are reported but not fitted by default.")  # fmt: skip
-@click.option("--scan", "scans", multiple=True, type=click.Choice(["exc_anionic", "exc_neutral", "em_exc420", "em_exc278"]), help="Scans --method global takes whole; repeatable. Default is the excitation scan only: on the 25-plate readout sweep, adding the 420 nm emission scan whole widened the between-session spread (see clophfit/prenspire/spectral.py), so all-scans is offered for comparison, not as the default.")  # fmt: skip
+@click.option("--scan", "scans", multiple=True, type=click.Choice(["exc", "em420", "em278"]), help="Whole scans for --method global, vanthoff-global, vanthoff-global-bayes and quench-bayes: exc is the excitation scan; em420 and em278 are emission scans excited at 420 and 278 nm. Repeatable. Default is exc only: on the 25-plate readout sweep, adding em420 widened the between-session spread (see clophfit/prenspire/spectral_run.py), so all-scans is offered for comparison, not as the default.")  # fmt: skip
 @click.option("--seed", type=int, default=0, show_default=True, help="NUTS seed for --method bayes; fixes the posterior draws so the 94 % HDI is reproducible run to run.")  # fmt: skip
 @click.option("--draws", type=int, default=4000, show_default=True, help="Posterior draws per chain for the Bayesian methods (tuning is half of that). The band-level ones sample in under a minute; each whole-spectrum one takes proportionally longer per draw, so budget minutes-per-scan there.")  # fmt: skip
 @click.option("--chains", type=click.IntRange(min=1), default=4, show_default=True, help="MCMC chains for the Bayesian methods. Four chains are the sanity floor for R-hat: a lost or label-flipped chain is cheap insurance when it can be seen, and a fixed --seed stays reproducible whether the chains run sequentially or in parallel.")  # fmt: skip
 @click.option("--cores", type=click.IntRange(min=1), help="CPU cores for --method bayes chain parallelism. Unset runs the chains in parallel (PyMC default, capped at the core count); 1 runs them sequentially.")  # fmt: skip
 @click.option("--target-accept", type=float, help="NUTS target acceptance for --method bayes, in (0, 1). Unset keeps the sampler default; higher (e.g. 0.9) trades step size for better mixing.")  # fmt: skip
 @click.option("--acid-state", is_flag=True, help="For --method global-bayes and global-bayes-marginal (pH plates): add the third acid state the two-state model cannot represent - the recurrent signal drop of the most acidic well that stays a straight line in the label ratio. Same conventions as --method global (band-level acid_scale): the acid state gets its own pK below K and its own plateau, E2_; the circle of acidic wells the user notes across many EnSpire plates is the case in point.")  # fmt: skip
-@click.option("--x-sigma", type=str, default=None, help="For --method bayes, global-bayes and vanthoff-bayes: prior SD on each well's true axis value - x_true ~ N(note value, sigma), per well, in the axis's own units (pH, or mM on ligand plates). The note value is an instrument reading, not an exact level, so a latent axis is a defensible option: 'auto' pools the note's replicate-row spread per index column (A04/B04/C04 are the same nominal target) into the sigma, a number (e.g. 0.15) fixes it. Default: the axis is fixed at the note values; the whole-spectrum Bayesian methods require it.")  # fmt: skip
+@click.option("--x-sigma", type=str, default=None, help="For --method bayes, global-bayes, vanthoff-bayes and vanthoff-global-bayes: prior SD on each well's true axis value - x_true ~ N(note value, sigma), per well, in the axis's own units (pH, or mM on ligand plates). The note value is an instrument reading, not an exact level, so a latent axis is a defensible option: 'auto' pools the note's replicate-row spread per index column (A04/B04/C04 are the same nominal target) into the sigma, a number (e.g. 0.15) fixes it. Default: the axis is fixed at the note values; the whole-spectrum Bayesian methods require it.")  # fmt: skip
+@click.option("--x-sigma-model", type=click.Choice(["constant", "proportional"]), default="constant", show_default=True, help="How --x-sigma scales across the wells of one sample. 'constant' applies it to every well, which is right on a pH axis where the electrode error is absolute. 'proportional' makes the SD sigma*value per well, which is what a serial dilution does: the 0/5/10/20/40/80/200/500/1000 mM chloride ladder is pipetted as 0-200 uL of a 1 M stock into 200 uL, so a 1 %% volumetric CV implies a Cl SD from 0.05 to 10 mM - a 200-fold spread no single number can express, where a constant sigma is too wide at the dilute end and too tight at the top. The blank keeps a small absolute floor, since a proportional error vanishes at zero and would pin that well.")  # fmt: skip
+@click.option("--u-vol", "u_file", type=click.Path(exists=True, dir_okay=False), default=None, help="For --method quench-bayes: a cl_u.csv with the per-condition volumetric chloride uncertainty (columns Cl,u_vol in mM, one row per condition). These are the DISPENSING errors only: the shared 1 M stock error is one parameter of the model, so folding it in here would claim the ladder's concentrations are independent when they are not. Without this file the vector is derived from the dilution design (--quench-total-ul, --quench-stock), assuming a pipette with a 0.2 %% relative floor and a 0.05 uL absolute floor.")  # fmt: skip
+@click.option("--quench-total-ul", type=float, default=202.0, show_default=True, help="For --method quench-bayes: final assay volume in uL, used only to derive --u-vol. The A08 plates dispensed 200 uL of salt mixture plus 2 uL of protein.")  # fmt: skip
+@click.option("--quench-stock", type=float, default=1000.0, show_default=True, help="For --method quench-bayes: NaCl stock concentration in mM, used only to derive --u-vol.")  # fmt: skip
+@click.option("--correct-loading/--no-correct-loading", "correct_loading", default=False, show_default=True, help="For --method vanthoff-global-bayes: divide each well's measured spectrum by its fitted protein factor before drawing the panels. Every well carries its own protein amount - on E08 the factors span 0.67-1.12, so two wells differ by 1.7x in every curve whatever their pH - and drawing them raw hides the isosbestic crossing both panels mark. Off by default because it changes the panels' units from the measured fluorescence to per-unit-protein.")  # fmt: skip
+@click.option("--quench-spectra", is_flag=True, help="For --method quench-bayes: fit the full-resolution variant (one background and amplitude per wavelength, profiled out) instead of one amplitude per channel. It costs a few seconds rather than one and is diagnostic only: the scans' peaks do not shift with chloride, so it does not change Kd, and it reads the same two channels.")  # fmt: skip
 @click.option("--robust/--no-robust", "robust", default=True, show_default=True, help="For --method bayes: Student-t (nu = 3) likelihood, which down-weights outliers; --no-robust gives a plain Normal, i.e. maximum likelihood with the latent axis still on.")  # fmt: skip
 @click.option("--bayes-screen", type=str, default=None, help="For --method bayes: point screen applied to the readouts before sampling, in the --screen form (e.g. studentized:0.05:5). A well flagged in any band is dropped from every band, so the posterior and the band fit see the same wells and the latent axis stays shared. Off by default: --robust instead down-weights outliers, which is not the same as deleting them.")  # fmt: skip
 @click.option("--global-screen", type=float, default=None, help="For --method global: family-wise level (e.g. 0.05) of a well screen - a well whose standardized whole-spectrum residual is beyond the chi-square cutoff is dropped and the fit repeated. Off by default, because this method never screened; set it when comparing against the screened band path.")  # fmt: skip
-@click.option("--global-boot", type=int, default=0, show_default=True, help="For --method global: well-cluster bootstrap replicates for the reported interval. The default 0 reports the delete-one-well jackknife only. Every replicate resamples whole wells - all scans and all wavelengths of a well together - because the wavelengths of a spectrum are not independent observations; the Jacobian error of a whole-spectrum fit comes out orders of magnitude too small. 500 is a sensible choice.")  # fmt: skip
-@click.option("--global-qc", type=float, default=None, metavar="Z", help="For --method global: run the per-scan screen (leave-one-out rank-2 SVD of each corrected scan) before the fit and drop wells whose residual exceeds median + Z*MAD in any scan, from every scan of the group. Z=6 is what the pH verification plates were calibrated at. Wells whose peak is below 5 %% of the plate median are never tested, so the dark saturating end of a ligand ladder is not mistaken for a broken well. The dropped wells are recorded in the K table.")  # fmt: skip
-@click.option("--global-strata", type=click.Choice(["none", "column"], case_sensitive=False), default="none", show_default=True, help="For --method global --global-boot: 'column' resamples wells within each plate column, which keeps every replicate spanning the titration axis (the design-preserving choice for these plates); 'none' resamples from one pool.")  # fmt: skip
-@click.option("--normalise-isosbestic", "isosbestic", type=str, default=None, metavar="[NM|auto|auto-scale]", help="Divide every well by its signal at the isosbestic point before fitting, which removes how much protein the well holds, its path length and its brightness while keeping the titration's shape. 'auto' locates one crossing per (sample, temperature). 'auto-scale' keeps those crossings and puts a sample's temperatures on ONE amplitude scale, which is what preserves the measured 20/37 C brightness ratio - use it whenever the two temperatures are drawn or fitted together. A number is a fixed wavelength in nm. A chloride titration has no such point - bound and free differ in brightness without crossing - so the auto forms normalise nothing there and change no number. Writes <stem>_isosbestic.csv recording the wavelength each group used.")  # fmt: skip
+@click.option("--global-boot", type=int, default=0, show_default=True, help="For --method global and vanthoff-global: well-cluster bootstrap replicates for the reported interval. For global the default 0 reports the delete-one-well jackknife only; for vanthoff-global the default 0 reports the naive Jacobian SE, which is scaled by the pooled residual sum of squares, so one broken well inflates every temperature at once. Every replicate resamples whole wells - all scans and all wavelengths of a well together - because the wavelengths of a spectrum are not independent observations; the Jacobian error of a whole-spectrum fit comes out orders of magnitude too small. For vanthoff-global each replicate refits the shared (a, b) across all temperatures, K becomes the median of the bootstrap and se the interval-based standard error, at several times the per-replicate cost of the single-temperature global bootstrap. 500 is a sensible choice.")  # fmt: skip
+@click.option("--global-qc", type=float, default=None, metavar="Z", help="For --method global and vanthoff-global: run the per-scan screen (leave-one-out rank-2 SVD of each corrected scan) before the fit and drop wells whose residual exceeds median + Z*MAD in any scan, from every scan of the group. Z=6 is what the pH verification plates were calibrated at. Wells whose peak is below 5 %% of the plate median are never tested, so the dark saturating end of a ligand ladder is not mistaken for a broken well. The dropped wells are recorded in the K table.")  # fmt: skip
+@click.option("--global-strata", type=click.Choice(["none", "column"], case_sensitive=False), default="none", show_default=True, help="For --global-boot with --method global or vanthoff-global: 'column' resamples wells within each plate column, which keeps every replicate spanning the titration axis (the design-preserving choice for these plates); 'none' resamples from one pool.")  # fmt: skip
+@click.option("--global-average-repeats", is_flag=True, help="For --method vanthoff-global: average replicate spectra within each --global-strata column before fitting, and in each bootstrap replicate resample the wells within each column before re-averaging. Requires --global-boot and --global-strata column; writes a separate *_vanthoff_global_mean result for comparison.")  # fmt: skip
+@click.option("--vanthoff-no-well-scale", is_flag=True, help="For --method vanthoff-global: do not fit a free amplitude per well. Use only when protein amount is controlled; it lets the global fit identify K from absolute signal as well as spectral shape. The default free amplitude absorbs protein-concentration variation.")  # fmt: skip
+@click.option("--normalise-isosbestic", "isosbestic", type=str, default=None, metavar="[NM|SCAN:NM|auto|auto-scale]", help="Divide every well by its signal at the reference wavelength before fitting. A number uses the excitation scan (for example 350); prefix with a source scan to use another readout, such as em278:350 or em420:650. 'auto' locates an excitation-scan crossing per sample and temperature; 'auto-scale' keeps those crossings on one amplitude scale across temperatures. Chloride titrations have no excitation-scan isosbestic crossing, so use an explicit emission reference wavelength. Writes <stem>_isosbestic.csv recording the wavelength each group used.")  # fmt: skip
 @click.option(
     "--iso-window",
     "iso_band",
@@ -822,11 +879,16 @@ def _dry_run_validation(inputs: _DryRunInputs) -> None:
 @click.option(
     "--x-pool",
     "x_pool",
-    type=click.Choice(["free", "shared", "partial"], case_sensitive=False),
+    type=click.Choice(
+        ["free", "shared", "partial", "partial-anchored"], case_sensitive=False
+    ),
     default="free",
     show_default=True,
     help="How the Bayesian methods treat the latent titrant axis across replicate "
-    "wells. free: every well gets its own x_true ~ N(x_note, sigma), which is right "
+    "wells. partial-anchored: like partial, but each well is pulled from its "
+    "group's truth toward the value its own note lists, by a weight the data "
+    "infer (0 = partial, 1 = the well's own reading). free: every well gets its "
+    "own x_true ~ N(x_note, sigma), which is right "
     "where the recorded axis can be wrong (an unverified Cl concentration) but "
     "makes three wells of one solution three different truths. shared: the wells "
     "of one replicate group share a single truth. partial: they share a group "
@@ -847,6 +909,18 @@ def _dry_run_validation(inputs: _DryRunInputs) -> None:
     help="What a replicate group is for --x-pool: 'column' reads it from the "
     "trailing column number of the well label (A04/B04/C04 are one solution), as "
     "the column QC strata do; 'none' makes every well its own group.",
+)
+@click.option(
+    "--residual-plots/--no-residual-plots",
+    "residual_plots",
+    default=False,
+    show_default=True,
+    help="For --method global and vanthoff-global: also write "
+    "<stem>_<sample>_residuals.pdf, one column per scan, showing the "
+    "standardized residual over wavelength and well, its distribution against a "
+    "normal, and its normal quantile plot. Descriptive: the wavelengths of one "
+    "spectrum are correlated, so the panels show how far the residuals are from "
+    "normal, not that a normality test on them is valid.",
 )
 @click.option(
     "--inspect",
@@ -876,6 +950,11 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
     cores: int | None,
     target_accept: float | None,
     x_sigma: str | None,
+    x_sigma_model: str,
+    u_file: str | None,
+    quench_total_ul: float,
+    quench_stock: float,
+    quench_spectra: bool,
     acid_state: bool,
     global_screen: float | None,
     robust: bool,
@@ -887,10 +966,14 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
     species_min: float | None,
     global_boot: int,
     global_strata: str,
+    global_average_repeats: bool,
+    vanthoff_no_well_scale: bool,
     global_qc: float | None,
     inspect: bool,
+    residual_plots: bool,
     x_pool: str,
     x_groups: str,
+    correct_loading: bool,
     dph_buffer: str | None,
     ppc: bool,
 ) -> None:
@@ -921,11 +1004,24 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
         "global-bayes",
         "global-bayes-marginal",
         "vanthoff-bayes",
+        "vanthoff-global-bayes",
     }:
         ctx.fail(
-            "--x-sigma applies to Bayesian methods only (it is a posterior prior, not an LM option)"
+            "--x-sigma sets a latent-axis prior for --method bayes, global-bayes, "
+            "global-bayes-marginal, vanthoff-bayes and vanthoff-global-bayes; the "
+            "quench methods model the chloride axis from --u-vol instead, so it "
+            "would be silently ignored here"
         )
-    scan_methods = {"global", "global-bayes", "global-bayes-marginal", "all"}
+    scan_methods = {
+        "global",
+        "global-bayes",
+        "global-bayes-marginal",
+        "vanthoff-global",
+        "vanthoff-global-bayes",
+        "quench-bayes",
+        "vanthoff-quench-bayes",
+        "all",
+    }
     if scans and method not in scan_methods:
         ctx.fail(
             f"--scan selects whole scans for {sorted(scan_methods)}; "
@@ -935,6 +1031,7 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
         "global",
         "global-bayes",
         "global-bayes-marginal",
+        "vanthoff-global",
         "svd",
         "both",
         "all",
@@ -944,16 +1041,31 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
             f"--global-qc screens the whole-spectrum methods {sorted(qc_methods)} "
             f"(got --method {method})"
         )
-    whole_ls_options = {
+    boot_options = {
         "--global-boot": global_boot > 0,
         "--global-strata": global_strata.lower() != "none",
-        "--global-screen": global_screen is not None,
     }
-    ignored = [name for name, given in whole_ls_options.items() if given]
-    if ignored and method not in {"global", "all"}:
+    ignored = [name for name, given in boot_options.items() if given]
+    if ignored and method not in {"global", "vanthoff-global", "all"}:
         ctx.fail(
-            f"{', '.join(ignored)} apply to --method global only "
+            f"{', '.join(ignored)} apply to --method global or vanthoff-global "
             f"(got --method {method}); they would be silently ignored"
+        )
+    if vanthoff_no_well_scale and method != "vanthoff-global":
+        ctx.fail("--vanthoff-no-well-scale applies only to --method vanthoff-global")
+    if global_average_repeats and (
+        method != "vanthoff-global"
+        or global_boot <= 0
+        or global_strata.lower() != "column"
+    ):
+        ctx.fail(
+            "--global-average-repeats requires --method vanthoff-global, "
+            "--global-boot > 0, and --global-strata column"
+        )
+    if global_screen is not None and method not in {"global", "all"}:
+        ctx.fail(
+            f"--global-screen applies to --method global only "
+            f"(got --method {method}); it would be silently ignored"
         )
     if inspect and method not in {"global", "all"}:
         ctx.fail(
@@ -965,11 +1077,18 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
         "global-bayes",
         "global-bayes-marginal",
         "vanthoff-bayes",
+        "vanthoff-global-bayes",
     }
-    if method not in bayes_methods and (x_pool != "free" or x_groups != "column"):
+    # Only the whole-spectrum fitters build the pooled latent axis; the band-level
+    # `bayes` and `vanthoff-bayes` fit named bands and never receive x_pool, so
+    # accepting it there would silently fit the free axis while the guard above
+    # let the user believe the axis was pooled.
+    pool_methods = {"global-bayes", "global-bayes-marginal", "vanthoff-global-bayes"}
+    if method not in pool_methods and (x_pool != "free" or x_groups != "column"):
         ctx.fail(
-            f"--x-pool and --x-groups shape the Bayesian latent axis "
-            f"{sorted(bayes_methods)} (got --method {method})"
+            f"--x-pool and --x-groups shape the whole-spectrum latent axis "
+            f"{sorted(pool_methods)} (got --method {method}); the band-level "
+            "posteriors fit each band's own axis and would ignore them"
         )
     if ppc and method != "global-bayes":
         ctx.fail(
@@ -992,6 +1111,8 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
         )
         x_pool = "free"
     species_min_methods = {
+        "vanthoff-global",
+        "vanthoff-global-bayes",
         "global",
         "global-bayes",
         "global-bayes-marginal",
@@ -1017,16 +1138,69 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
             f"{sorted(window_methods)} (got --method {method}); the band and svd "
             "paths divide by the reference whole"
         )
+    residual_methods = {
+        "global",
+        "global-bayes",
+        "global-bayes-marginal",
+        "vanthoff-global",
+        "vanthoff-global-bayes",
+        "quench-bayes",
+        "vanthoff-quench-bayes",
+        "all",
+    }
+    if residual_plots and method not in residual_methods:
+        # the option used to be accepted by every method and honoured by two,
+        # so a run that asked for residual panels got none and no warning
+        ctx.fail(
+            f"--residual-plots writes the residual panels of {sorted(residual_methods)} "
+            f"(got --method {method}); that path does not draw them"
+        )
     if acid_state and method not in {"global-bayes", "global-bayes-marginal"}:
         ctx.fail(
             "--acid-state applies to --method global-bayes and "
             "global-bayes-marginal only"
         )
     iso = _parse_isosbestic(isosbestic)
+    if not robust and method != "bayes":
+        # --robust/--no-robust shapes only the band-level posterior; accepting
+        # it elsewhere let a van't Hoff or whole-spectrum run look as though it
+        # had switched likelihoods when nothing happened
+        ctx.fail(
+            f"--no-robust selects the likelihood of --method bayes only "
+            f"(got --method {method}); the whole-spectrum and van't Hoff "
+            "posteriors are fixed at a Normal likelihood"
+        )
+    if correct_loading and iso is not None:
+        # Both estimate the same per-well scale. Dividing by the isosbestic
+        # already removes the well's amount, path length and brightness - the
+        # fitted loading then collapses to 1.00 +- 0.02 on E08, from a 9 %
+        # spread unnormalised - so asking for both counts one parameter twice
+        # and leaves the panels claiming a correction that is no longer there.
+        ctx.fail(
+            "--correct-loading and --normalise-isosbestic both estimate the "
+            "per-well amount: normalising already drives the fitted loading to "
+            "1, so a loading-corrected panel would show a correction that is "
+            "not being made. Pick one"
+        )
+    scan_bands = tuple(
+        band
+        for scan in scans
+        for band in {
+            "exc": ("exc_anionic", "exc_neutral"),
+            "em420": ("em_exc420",),
+            "em278": ("em_exc278",),
+        }[scan]
+    )
     # one record of this invocation, written beside whatever each method produces
     run_provenance = _provenance(ctx)
-    if iso is not None:
-        write_isosbestic_table(ef, Path(note_f), Path(out), isosbestic=iso)
+    # The crossing is located whether or not the fit uses it: it is a property
+    # of the sample and temperature, it moves with them (A08: 459.6 nm at 20 C,
+    # 455.2 at 37 C), and it is the wavelength a normalised run would have
+    # divided by. Writing it unconditionally means a later run can reproduce a
+    # normalised one, and a reader can see why chloride plates report nan.
+    write_isosbestic_table(
+        ef, Path(note_f), Path(out), isosbestic="auto" if iso is None else iso
+    )
     try:  # ruff: ignore[too-many-statements-in-try-clause]
         if method in {"band", "both", "all"}:
             _echo_messages(
@@ -1062,7 +1236,7 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
                     Path(note_f),
                     Path(out),
                     buffer=buffer,
-                    scans=scans,
+                    scans=scan_bands,
                     screen=global_screen,
                     isosbestic=iso,
                     iso_band=3.0 if iso_band is None else iso_band,
@@ -1071,12 +1245,13 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
                     strata=global_strata,
                     qc=global_qc,
                     inspect=inspect,
+                    residual_plots=residual_plots,
                     provenance=run_provenance,
                 )
             )
-        if method == "vanthoff":
+        if method == "vanthoff-band":
             _echo_messages(
-                run_vanthoff(
+                run_vanthoff_band(
                     ef,
                     Path(note_f),
                     Path(out),
@@ -1085,6 +1260,103 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
                     provenance=run_provenance,
                 ).messages
             )
+        if method == "vanthoff-global":
+            _echo_messages(
+                run_vanthoff_global(
+                    ef,
+                    Path(note_f),
+                    Path(out),
+                    buffer=buffer,
+                    scans=scan_bands,
+                    isosbestic=iso,
+                    iso_band=3.0 if iso_band is None else iso_band,
+                    species_min=species_min,
+                    qc=global_qc,
+                    n_boot=global_boot,
+                    strata=global_strata,
+                    average_repeats=global_average_repeats,
+                    well_scale=not vanthoff_no_well_scale,
+                    residual_plots=residual_plots,
+                    provenance=run_provenance,
+                ).messages
+            )
+        if method == "vanthoff-global-bayes":
+            if x_sigma is None:
+                ctx.fail(
+                    "--method vanthoff-global-bayes requires --x-sigma "
+                    "(auto or a titrant-axis SD)"
+                )
+            _echo_messages(
+                run_vanthoff_global_bayes(
+                    ef,
+                    Path(note_f),
+                    Path(out),
+                    buffer=buffer,
+                    x_sigma=x_sigma,
+                    seed=seed,
+                    draws=draws,
+                    chains=chains,
+                    cores=cores,
+                    target_accept=target_accept,
+                    scans=scan_bands,
+                    isosbestic=iso,
+                    iso_band=3.0 if iso_band is None else iso_band,
+                    species_min=species_min,
+                    residual_plots=residual_plots,
+                    x_pool=x_pool,
+                    x_groups=x_groups,
+                    correct_loading=correct_loading,
+                    provenance=run_provenance,
+                ).messages
+            )
+        if method == "quench-bayes":
+            runs = run_quench_bayes(
+                ef,
+                Path(note_f),
+                Path(out),
+                u_file=None if u_file is None else Path(u_file),
+                buffer=buffer,
+                seed=seed,
+                draws=draws,
+                chains=chains,
+                cores=cores,
+                target_accept=target_accept,
+                spectra=quench_spectra,
+                residual_plots=residual_plots,
+                scans=scans,
+                total_ul=quench_total_ul,
+                stock_mmol=quench_stock,
+            )
+            table = pd.concat([r.table for r in runs], ignore_index=True)
+            stem = Path(note_f).name.removesuffix("_note.csv")
+            table.to_csv(Path(out) / f"{stem}_K_quench_bayes.csv", index=False)
+            for r in runs:
+                print(
+                    f"{r.sample} at {r.temp}: Kd {r.table.Kd.iloc[0]:.2f} mM "
+                    f"[{r.table.hdi03.iloc[0]:.2f}, {r.table.hdi97.iloc[0]:.2f}] "
+                    f"sigma_protein {r.table.sigma_protein.iloc[0]:.3f} "
+                    f"({r.table.n_conc.iloc[0]}x{r.table.n_rep.iloc[0]}x"
+                    f"{r.table.n_channel.iloc[0]})"
+                )
+        if method == "vanthoff-quench-bayes":
+            table = run_vanthoff_quench_bayes(
+                ef,
+                Path(note_f),
+                Path(out),
+                u_file=None if u_file is None else Path(u_file),
+                buffer=buffer,
+                seed=seed,
+                draws=draws,
+                chains=chains,
+                cores=cores,
+                target_accept=target_accept,
+                scans=scans,
+                residual_plots=residual_plots,
+                total_ul=quench_total_ul,
+                stock_mmol=quench_stock,
+            )
+            stem = Path(note_f).name.removesuffix("_note.csv")
+            table.to_csv(Path(out) / f"{stem}_K_vanthoff_quench_bayes.csv", index=False)
         if method == "vanthoff-bayes":
             _echo_messages(
                 run_vanthoff_bayes(
@@ -1135,8 +1407,10 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
                     suffix="global_bayes",
                     label="global Bayes",
                     buffer=buffer,
-                    scans=scans,
+                    scans=scan_bands,
                     x_sigma=x_sigma,
+                    x_sigma_model=x_sigma_model,
+                    residual_plots=residual_plots,
                     acid_state=acid_state,
                     seed=seed,
                     draws=draws,
@@ -1166,8 +1440,10 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
                     suffix="global_bayes_marginal",
                     label="global Bayes marginal",
                     buffer=buffer,
-                    scans=scans,
+                    scans=scan_bands,
                     x_sigma=x_sigma,
+                    x_sigma_model=x_sigma_model,
+                    residual_plots=residual_plots,
                     acid_state=acid_state,
                     seed=seed,
                     draws=draws,
@@ -1244,7 +1520,18 @@ def _parse_isosbestic(value: str | None) -> float | str | None:
     try:
         lam = float(text)
     except ValueError as err:
-        msg = f"--normalise-isosbestic expects a wavelength in nm or 'auto', got {value!r}"
+        scan = None
+        if ":" in text:
+            try:
+                scan, lam = parse_isosbestic_reference(text)
+            except ValueError:
+                scan = None
+            if scan is not None and lam > 0:
+                return f"{scan}:{lam:g}"
+        msg = (
+            "--normalise-isosbestic expects a wavelength, 'auto', "
+            "or a source such as 'em278:350'"
+        )
         raise click.BadParameter(msg) from err
     if lam <= 0:
         msg = f"--normalise-isosbestic expects a positive wavelength, got {lam}"

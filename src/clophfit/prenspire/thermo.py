@@ -31,6 +31,7 @@ import pymc as pm  # type: ignore[import-untyped]
 from lmfit import Parameters
 from pytensor.tensor import as_tensor_variable
 
+from clophfit.fitting.bayes_config import NUTS_SAMPLER
 from clophfit.prenspire import bands as bands_module
 from clophfit.prenspire.bands import (
     DIRECT_BANDS,
@@ -41,7 +42,7 @@ from clophfit.prenspire.bands import (
     subtract_buffer,
 )
 from clophfit.prenspire.prenspire import EnspireFile, merge_enspire_files
-from clophfit.prenspire.spectral import isosbestic_by_group
+from clophfit.prenspire.spectral_run import isosbestic_by_group
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -425,6 +426,7 @@ def fit_vanthoff_model_bayes(  # ruff: ignore[too-many-arguments]
             target_accept=target_accept,
             random_seed=seed,
             initvals={"A": init.a, "B": init.b},
+            nuts_sampler=NUTS_SAMPLER,
             return_inferencedata=True,
             progressbar=False,
         )
