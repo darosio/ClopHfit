@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, ClassVar, cast
 
 import arviz as az  # type: ignore[import-untyped]
 import numpy as np
@@ -336,3 +337,54 @@ def test_fit_bands_bayes_reports_an_underdetermined_band_as_unfitted() -> None:
     assert np.isnan(bb.k)
     assert np.isnan(bb.hdi03)
     assert np.isnan(bb.hdi97)
+
+
+def test_classify_matches_a_measured_temperature_to_its_setpoint_block() -> None:
+    """The note may record the chamber temperature, not the programmed setpoint.
+
+    EnSpire labels each measurement block with the setpoint it was told to hold.
+    On the E2GFP van't Hoff plate the chamber settled at 29.50, 34.37 and 39.30
+    for blocks labelled 30, 35 and 40, and the note was corrected to those
+    measured values. Comparing the two as strings - which truncates at the dot -
+    dropped three of the six temperatures without a word, and the model then
+    reported a van't Hoff slope from the surviving half.
+    """
+
+    class _Stub:
+        measurements: ClassVar[dict[str, dict[str, dict[str, str]]]] = {
+            "A": {
+                "metadata": {
+                    "temp": "15",
+                    "Monochromator": "Excitation",
+                    "Wavelength": "520",
+                }
+            },
+            "D": {
+                "metadata": {
+                    "temp": "30",
+                    "Monochromator": "Excitation",
+                    "Wavelength": "520",
+                }
+            },
+            "F": {
+                "metadata": {
+                    "temp": "40",
+                    "Monochromator": "Excitation",
+                    "Wavelength": "520",
+                }
+            },
+        }
+
+    stub = cast("Any", _Stub())
+
+    def labels(at: object) -> list[str]:
+        # one excitation label yields both the anionic and the neutral readout
+        return sorted({r.label for r in classify(stub, at)})  # type: ignore[arg-type]
+
+    assert labels(29.5) == ["D"]
+    assert labels(39.3) == ["F"]
+    assert labels(15.0) == ["A"]
+    assert labels("15") == ["A"]
+    # a temperature no block landed near is left unmatched, never snapped to a
+    # neighbour: 25 C is 5 C from both blocks it could be confused with
+    assert classify(stub, 25.0) == []

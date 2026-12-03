@@ -123,6 +123,31 @@ PH_ACID_END = 6.0
 # point screen handed to fit_binding_glob unless asked otherwise
 DEFAULT_SCREEN = "studentized:0.05:5"
 _PROTEIN_EXCITATION = 350.0
+#: Degrees Celsius a note's recorded chamber temperature may sit from the value
+#: the export labels its measurement block with. EnSpire writes the *programmed*
+#: setpoint in the block header while the run stabilises a little short of it, so
+#: on the E2GFP van't Hoff plate the note records 29.50, 34.37 and 39.30 for
+#: blocks labelled 30, 35 and 40. The two are different numbers for the same
+#: measurement, and comparing them as strings is what silently discarded three of
+#: the six temperatures. Blocks are 5 C apart here, so a 1 C window cannot pick
+#: two, and a temperature that matches none is left unmatched rather than
+#: snapped to the nearest.
+_BLOCK_TEMP_TOL = 1.0
+
+
+def _block_temperature(value: object) -> float | None:
+    """Read a measurement block's temperature, or ``None`` when it has none."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text in {"", "nan", "None", "N/A"}:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
 _BLANK_FRACTION = 0.05
 _MIN_ROW_POINTS = 5
 _MIN_RANK_POINTS = 4
@@ -193,6 +218,9 @@ def classify(
         The parsed EnSpire export.
     temp : str | float | None
         Keep only labels measured at this temperature; None keeps every label.
+        Compared numerically to within :data:`_BLOCK_TEMP_TOL`, because the
+        export labels its block with the programmed setpoint and the note may
+        carry the temperature the chamber actually held.
     is_ph : bool
         Which anionic-band window to use: ``ANIONIC`` (480-495 nm, where a pH
         titration's own reproducibility is best) for a pH titration, or
@@ -206,16 +234,16 @@ def classify(
         The titrating bands the labels of this temperature offer, in scan
         order.
     """
-    wanted = None if temp is None or str(temp) in {"nan", "None", ""} else str(temp)
+    wanted = None if temp is None or str(temp) in {"nan", "None", ""} else temp
+    want_t = _block_temperature(wanted)
     anionic = ANIONIC if is_ph else ANIONIC_CL
     readouts: list[Readout] = []
     for label, meas in ef.measurements.items():
         md = meas["metadata"]
-        if (
-            wanted is not None
-            and str(md.get("temp")).split(".")[0] != wanted.split(".")[0]
-        ):
-            continue
+        if want_t is not None:
+            block_t = _block_temperature(md.get("temp"))
+            if block_t is None or abs(block_t - want_t) > _BLOCK_TEMP_TOL:
+                continue
         if md["Monochromator"] == "Excitation":
             readouts += [
                 Readout("exc_anionic", label, *anionic),
