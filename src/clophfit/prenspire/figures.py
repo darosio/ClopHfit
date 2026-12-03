@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from pathlib import Path
 
+    from matplotlib.axes import Axes
     from matplotlib.backends.backend_pdf import PdfPages
 
     from clophfit.clophfit_types import ArrayF
@@ -1409,84 +1410,14 @@ def _draw_group(  # ruff: ignore[complex-structure, too-many-branches, too-many-
     ax.set_anchor("C")  # square and centred in its (narrower) column
 
 
-def plot_quench_panels(  # ruff: ignore[too-many-arguments, too-many-statements, too-many-branches]
-    path: Path,
+def _draw_quench_ladder(
+    ladder_ax: Axes,
     *,
-    title: str,
     conc: ArrayF,
-    protein: np.ndarray,
-    q_obs: np.ndarray,
     kd: np.ndarray,
-    x_true: np.ndarray,
-    sigma_protein: np.ndarray,
-    u_vol: ArrayF,
-    wells: Sequence[str] = (),
-    background: np.ndarray | None = None,
-    per_channel: np.ndarray | None = None,
-) -> Path:
-    """Draw what the chloride quenching fit found, and what it did not.
-
-    Four panels answer the questions a single Kd does not:
-
-    - the ladder: the observed unquenched fraction per well against chloride,
-      over the posterior's curve with its 94 % band. Points off the curve are
-      wells whose chloride or protein the model had to move.
-    - protein loading: the posterior relative protein factor per well, with the
-      zero-chloride controls highlighted. Their spread *is* ``sigma_protein``:
-      three wells inform it, so it is reported with an interval, not as a
-      number.
-    - chloride: how far each well's latent concentration moved from nominal,
-      against the volumetric uncertainty the caller supplied. A shift much
-      larger than ``u_vol`` means the model is using the axis to absorb a
-      misfit rather than to describe a real pipetting error.
-    - residuals: the standardized residual of the two measured channels against
-      chloride, so a systematic shape (a saturating top, a compressed bottom)
-      shows up where the quench curve cannot hide it.
-
-    Parameters
-    ----------
-    path : Path
-        Where to write the figure.
-    title : str
-        Panel title, usually "<sample> at <temperature>".
-    conc : ArrayF
-        ``(n_conc,)`` nominal chloride, mM.
-    protein : np.ndarray
-        ``(n_draw, n_conc, n_rep)`` relative protein factor draws.
-    q_obs : np.ndarray
-        ``(n_conc, n_rep)`` observed unquenched fraction, per well.
-    kd : np.ndarray
-        ``(n_draw,)`` dissociation constant draws, mM.
-    x_true : np.ndarray
-        ``(n_draw, n_conc, n_rep)`` latent chloride draws.
-    sigma_protein : np.ndarray
-        ``(n_draw,)`` protein-spread draws.
-    u_vol : ArrayF
-        ``(n_conc,)`` volumetric SD the fit was given, mM.
-    wells : Sequence[str]
-        Well label per (condition, replicate) slot, so the residual panel can
-        name the wells that sit off the line rather than only marking them.
-    background : np.ndarray | None
-        ``(n_draw,)`` channel background the fit inferred, so the residual can
-        be taken against a model carrying the same offset the observations do.
-        ``None`` treats the background as zero.
-    per_channel : np.ndarray | None
-        ``(n_channel, n_conc, n_rep)`` fraction from each channel on its own.
-        Shown as a second residual panel: the channels have different
-        backgrounds and amplitudes, so a mean ratio can sit off the curve for
-        reasons no single ``q`` describes, and the per-channel view is what
-        says whether the fit is wrong or the diagnostic is.
-
-    Returns
-    -------
-    Path
-        The path of the figure that was written.
-    """
-    import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
-
-    fig, axes = plt.subplots(2, 2, figsize=(12.0, 8.0), constrained_layout=True)
-    ladder_ax, protein_ax, conc_ax, resid_ax = axes.ravel()
-    n_conc, n_rep = q_obs.shape
+    q_obs: np.ndarray,
+) -> None:
+    """Draw the unquenched-fraction ladder: the wells over the posterior curve."""
     grid = np.logspace(np.log10(max(conc[1], 1e-3) / 3), np.log10(conc[-1] * 1.5), 200)
     med_kd = float(np.median(kd))
     curves = med_kd / (med_kd + grid)
@@ -1529,6 +1460,17 @@ def plot_quench_panels(  # ruff: ignore[too-many-arguments, too-many-statements,
     )
     ladder_ax.legend(fontsize=8)
 
+
+def _draw_quench_protein(
+    protein_ax: Axes,
+    *,
+    protein: np.ndarray,
+    sigma_protein: np.ndarray,
+    q_obs: np.ndarray,
+    wells: Sequence[str],
+) -> None:
+    """Draw the per-well relative protein factor, with the zero-chloride spread."""
+    n_conc, n_rep = q_obs.shape
     med_p = np.median(protein, axis=0)
     plo, phi = np.quantile(protein, [0.03, 0.97], axis=0)
     xpos = np.arange(n_conc * n_rep)
@@ -1586,6 +1528,16 @@ def plot_quench_panels(  # ruff: ignore[too-many-arguments, too-many-statements,
         f"{np.quantile(sigma_protein, 0.97):.4f}]"
     )
 
+
+def _draw_quench_chloride(
+    conc_ax: Axes,
+    *,
+    conc: ArrayF,
+    x_true: np.ndarray,
+    u_vol: ArrayF,
+) -> None:
+    """Draw how far each well's latent chloride moved from its nominal value."""
+    n_rep = x_true.shape[-1]
     shift = (np.median(x_true, axis=0) - conc[:, None]).ravel()
     nominal = np.repeat(conc, n_rep)
     # the uncertainty is per condition, so draw it as a band, not one slab:
@@ -1613,6 +1565,21 @@ def plot_quench_panels(  # ruff: ignore[too-many-arguments, too-many-statements,
     )
     conc_ax.legend(fontsize=8)
 
+
+def _draw_quench_residual(  # ruff: ignore[too-many-arguments] - one input per panel quantity
+    resid_ax: Axes,
+    *,
+    conc: ArrayF,
+    kd: np.ndarray,
+    x_true: np.ndarray,
+    q_obs: np.ndarray,
+    background: np.ndarray | None,
+    protein: np.ndarray,
+    per_channel: np.ndarray | None,
+    wells: Sequence[str],
+) -> None:
+    """Draw observed minus fitted unquenched fraction, naming the worst wells."""
+    n_conc, n_rep = q_obs.shape
     # Compare like with like. `q_obs` is a ratio of raw amplitudes, so it still
     # carries the plate background: at saturation it tends to b/S0 rather than
     # zero - about 0.05 on this plate - and the whole curve sits above the
@@ -1705,7 +1672,208 @@ def plot_quench_panels(  # ruff: ignore[too-many-arguments, too-many-statements,
     resid_ax.set_title(f"residual: rms {rms:.4f}, worst wells labelled")
     if per_channel is not None:
         resid_ax.legend(fontsize=6, loc="upper right", ncol=2)
+
+
+def plot_quench_panels(  # ruff: ignore[too-many-arguments]
+    path: Path,
+    *,
+    title: str,
+    conc: ArrayF,
+    protein: np.ndarray,
+    q_obs: np.ndarray,
+    kd: np.ndarray,
+    x_true: np.ndarray,
+    sigma_protein: np.ndarray,
+    u_vol: ArrayF,
+    wells: Sequence[str] = (),
+    background: np.ndarray | None = None,
+    per_channel: np.ndarray | None = None,
+) -> Path:
+    """Draw what the chloride quenching fit found, and what it did not.
+
+    Four panels answer the questions a single Kd does not:
+
+    - the ladder: the observed unquenched fraction per well against chloride,
+      over the posterior's curve with its 94 % band. Points off the curve are
+      wells whose chloride or protein the model had to move.
+    - protein loading: the posterior relative protein factor per well, with the
+      zero-chloride controls highlighted. Their spread *is* ``sigma_protein``:
+      three wells inform it, so it is reported with an interval, not as a
+      number.
+    - chloride: how far each well's latent concentration moved from nominal,
+      against the volumetric uncertainty the caller supplied. A shift much
+      larger than ``u_vol`` means the model is using the axis to absorb a
+      misfit rather than to describe a real pipetting error.
+    - residuals: the standardized residual of the two measured channels against
+      chloride, so a systematic shape (a saturating top, a compressed bottom)
+      shows up where the quench curve cannot hide it.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the figure.
+    title : str
+        Panel title, usually "<sample> at <temperature>".
+    conc : ArrayF
+        ``(n_conc,)`` nominal chloride, mM.
+    protein : np.ndarray
+        ``(n_draw, n_conc, n_rep)`` relative protein factor draws.
+    q_obs : np.ndarray
+        ``(n_conc, n_rep)`` observed unquenched fraction, per well.
+    kd : np.ndarray
+        ``(n_draw,)`` dissociation constant draws, mM.
+    x_true : np.ndarray
+        ``(n_draw, n_conc, n_rep)`` latent chloride draws.
+    sigma_protein : np.ndarray
+        ``(n_draw,)`` protein-spread draws.
+    u_vol : ArrayF
+        ``(n_conc,)`` volumetric SD the fit was given, mM.
+    wells : Sequence[str]
+        Well label per (condition, replicate) slot, so the residual panel can
+        name the wells that sit off the line rather than only marking them.
+    background : np.ndarray | None
+        ``(n_draw,)`` channel background the fit inferred, so the residual can
+        be taken against a model carrying the same offset the observations do.
+        ``None`` treats the background as zero.
+    per_channel : np.ndarray | None
+        ``(n_channel, n_conc, n_rep)`` fraction from each channel on its own.
+        Shown as a second residual panel: the channels have different
+        backgrounds and amplitudes, so a mean ratio can sit off the curve for
+        reasons no single ``q`` describes, and the per-channel view is what
+        says whether the fit is wrong or the diagnostic is.
+
+    Returns
+    -------
+    Path
+        The path of the figure that was written.
+    """
+    import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
+
+    fig, axes = plt.subplots(2, 2, figsize=(12.0, 8.0), constrained_layout=True)
+    ladder_ax, protein_ax, conc_ax, resid_ax = axes.ravel()
+    _draw_quench_ladder(ladder_ax, conc=conc, kd=kd, q_obs=q_obs)
+    _draw_quench_protein(
+        protein_ax,
+        protein=protein,
+        sigma_protein=sigma_protein,
+        q_obs=q_obs,
+        wells=wells,
+    )
+    _draw_quench_chloride(conc_ax, conc=conc, x_true=x_true, u_vol=u_vol)
+    _draw_quench_residual(
+        resid_ax,
+        conc=conc,
+        kd=kd,
+        x_true=x_true,
+        q_obs=q_obs,
+        background=background,
+        protein=protein,
+        per_channel=per_channel,
+        wells=wells,
+    )
     fig.suptitle(f"{title}: chloride quenching")
+    fig.savefig(path, bbox_inches="tight")
+    plt.close(fig)
+    return path
+
+
+def plot_quench_joint_residuals(  # ruff: ignore[too-many-arguments]
+    path: Path,
+    *,
+    title: str,
+    conc: ArrayF,
+    temps: Sequence[str],
+    protein: np.ndarray,
+    sigma_protein: np.ndarray,
+    x_true: np.ndarray,
+    kd_t: np.ndarray,
+    q_obs: np.ndarray,
+    u_vol: ArrayF,
+    wells: Sequence[str] = (),
+    background: np.ndarray | None = None,
+    per_channel: np.ndarray | None = None,
+) -> Path:
+    """Draw a joint chloride fit's residuals: shared panels once, then per temperature.
+
+    The protein loading and the chloride axis are the same at every temperature
+    (the wells are one aliquot set and the ladder was dispensed once), so they
+    sit in one top row. Each temperature then gets its own row: the ladder over
+    its Kd curve, and the residual of that temperature's reads. Drawing the
+    shared panels once per temperature, as the single-temperature figure does,
+    showed two identical panels and left the reader to infer that they were
+    shared.
+
+    Parameters
+    ----------
+    path : Path
+        Where to write the figure.
+    title : str
+        Sample name.
+    conc : ArrayF
+        ``(n_conc,)`` nominal chloride, mM.
+    temps : Sequence[str]
+        Temperature label per row, in the order of ``kd_t`` and ``q_obs``.
+    protein : np.ndarray
+        ``(n_draw, n_conc, n_rep)`` relative protein factor, shared.
+    sigma_protein : np.ndarray
+        ``(n_draw,)`` protein-spread draws.
+    x_true : np.ndarray
+        ``(n_draw, n_conc, n_rep)`` latent chloride, shared.
+    kd_t : np.ndarray
+        ``(n_draw, n_temp)`` Kd draws, one column per temperature.
+    q_obs : np.ndarray
+        ``(n_temp, n_conc, n_rep)`` observed unquenched fraction.
+    u_vol : ArrayF
+        ``(n_conc,)`` volumetric SD the fit was given, mM.
+    wells : Sequence[str]
+        Well label per (condition, replicate) slot.
+    background : np.ndarray | None
+        Channel background draws, as in :func:`plot_quench_panels`.
+    per_channel : np.ndarray | None
+        ``(n_temp, n_channel, n_conc, n_rep)`` fraction from each channel.
+
+    Returns
+    -------
+    Path
+        The path of the figure that was written.
+    """
+    import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
+
+    n_temp = len(temps)
+    fig = plt.figure(figsize=(12.0, 4.0 * (n_temp + 1)), constrained_layout=True)
+    grid = fig.add_gridspec(n_temp + 1, 2)
+    protein_ax = fig.add_subplot(grid[0, 0])
+    conc_ax = fig.add_subplot(grid[0, 1])
+    _draw_quench_protein(
+        protein_ax,
+        protein=protein,
+        sigma_protein=sigma_protein,
+        q_obs=q_obs[0],
+        wells=wells,
+    )
+    _draw_quench_chloride(conc_ax, conc=conc, x_true=x_true, u_vol=u_vol)
+    for k, temp in enumerate(temps):
+        ladder_ax = fig.add_subplot(grid[k + 1, 0])
+        resid_ax = fig.add_subplot(grid[k + 1, 1])
+        kd = kd_t[:, k]
+        _draw_quench_ladder(ladder_ax, conc=conc, kd=kd, q_obs=q_obs[k])
+        ladder_ax.set_title(f"{temp} C: {ladder_ax.get_title()}")
+        _draw_quench_residual(
+            resid_ax,
+            conc=conc,
+            kd=kd,
+            x_true=x_true,
+            q_obs=q_obs[k],
+            background=background,
+            protein=protein,
+            per_channel=None if per_channel is None else per_channel[k],
+            wells=wells,
+        )
+        resid_ax.set_title(f"{temp} C: {resid_ax.get_title()}")
+    fig.suptitle(
+        f"{title}: chloride quenching; protein loading and chloride axis are "
+        "shared by both temperatures"
+    )
     fig.savefig(path, bbox_inches="tight")
     plt.close(fig)
     return path

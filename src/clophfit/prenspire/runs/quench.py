@@ -1047,6 +1047,7 @@ def _write_vanthoff_quench_figure(  # ruff: ignore[too-many-arguments]
     import matplotlib.pyplot as plt  # ruff: ignore[import-outside-top-level]
 
     from clophfit.prenspire.figures import (  # ruff: ignore[import-outside-top-level]
+        plot_quench_joint_residuals,
         plot_vanthoff_quench,
     )
 
@@ -1078,20 +1079,32 @@ def _write_vanthoff_quench_figure(  # ruff: ignore[too-many-arguments]
     )
     plt.close("all")
     if residual_plots:
-        for k, one in enumerate(ladders):
-            _plot_quench_residuals(
-                out_dir / f"{stem}_{name}_{data.temps[k]!s}p0_vanthoff_residuals.pdf",
-                title=f"{name} at {data.temps[k]}",
-                ladder=one,
-                trace=trace,
-                temp_index=k,
-                u_vol=u_vol,
-                wells=wells,
-                per_channel=_fraction_per_channel(one, prof),
-                background=(
-                    None
-                    if "background" not in post
-                    else np.asarray(post["background"].values).ravel()
-                ),
-            )
+        # one figure per sample: the loading and the chloride axis are shared by
+        # the temperatures, so they are drawn once and each temperature adds its
+        # own ladder and residual row
+        plot_quench_joint_residuals(
+            out_dir / f"{stem}_{name}_vanthoff_residuals.pdf",
+            title=str(name),
+            conc=ladders[0].conc,
+            temps=[str(t) for t in data.temps],
+            protein=np.asarray(post["protein_factor"].values).reshape(
+                -1, data.n_conc, data.n_rep
+            ),
+            sigma_protein=np.asarray(post["sigma_protein"].values).ravel(),
+            x_true=np.asarray(post["x_true"].values).reshape(
+                -1, data.n_conc, data.n_rep
+            ),
+            kd_t=np.asarray(post["Kd_T"].values).reshape(-1, len(ladders)),
+            q_obs=np.stack([_observed_fraction(one, prof) for one in ladders], axis=0),
+            u_vol=u_vol,
+            wells=wells,
+            background=(
+                None
+                if "background" not in post
+                else np.asarray(post["background"].values).ravel()
+            ),
+            per_channel=np.stack(
+                [_fraction_per_channel(one, prof) for one in ladders], axis=0
+            ),
+        )
     return path

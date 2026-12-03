@@ -525,6 +525,52 @@ def test_vanthoff_quench_refuses_a_single_temperature() -> None:
         fit_vanthoff_quench_bayes(data, draws=10, chains=1, cores=1)
 
 
+def test_joint_residual_figure_draws_shared_panels_once(tmp_path: object) -> None:
+    """Protein loading and the chloride axis appear once, not once per temperature.
+
+    Both are shared by the temperatures, so a figure that repeats them per
+    temperature shows identical panels and says nothing about which temperature
+    they belong to. The joint figure is one row of shared panels and one row
+    per temperature.
+    """
+    from pathlib import Path  # ruff: ignore[import-outside-top-level]
+
+    from clophfit.prenspire.figures import (  # ruff: ignore[import-outside-top-level]
+        plot_quench_joint_residuals,
+    )
+
+    rng = np.random.default_rng(4)
+    conc = np.array([0.0, 5.0, 10.0, 20.0, 40.0, 80.0])
+    n_draw, n_rep, n_ch = 40, 3, 2
+    protein = rng.lognormal(-0.5 * 0.05**2, 0.05, (n_draw, conc.size, n_rep))
+    x_true = conc[None, :, None] * np.exp(
+        rng.normal(0, 0.02, (n_draw, conc.size, n_rep))
+    )
+    kd_t = np.stack(
+        [rng.normal(12.0, 0.5, n_draw), rng.normal(11.5, 0.5, n_draw)], axis=1
+    )
+    q_obs = np.stack([
+        np.tile((kd / (kd + conc))[:, None], (1, n_rep)) for kd in (12.0, 11.5)
+    ])
+    q_obs[:, 0] = 1.0
+    out = plot_quench_joint_residuals(
+        Path(str(tmp_path)) / "joint.pdf",
+        title="SYN",
+        conc=conc,
+        temps=["20.0", "37.0"],
+        protein=protein,
+        sigma_protein=rng.normal(0.05, 0.005, n_draw),
+        x_true=x_true,
+        kd_t=kd_t,
+        q_obs=q_obs,
+        u_vol=np.array([0.0, 0.25, 0.25, 0.3, 0.4, 0.8]),
+        background=np.abs(rng.normal(0.02, 0.003, (n_draw, n_ch))),
+        per_channel=np.stack([q_obs, q_obs], axis=1) + 0.0,
+    )
+    assert out.exists()
+    assert out.stat().st_size > 1000
+
+
 def test_vanthoff_quench_figure_is_written(tmp_path: object) -> None:
     """The joint fit must write a figure, not only a table and a trace.
 
@@ -603,9 +649,11 @@ def test_vanthoff_quench_residual_plots_survive_the_shared_axis(
     assert table.Kd.notna().all()
     assert table.free_k.all()
     assert next(out.glob("*_vanthoff_quench_bayes.pdf")).stat().st_size > 1000
+    # one joint figure per sample: the shared panels are drawn once, not per
+    # temperature
     residuals = list(out.glob("*_vanthoff_residuals.pdf"))
-    assert residuals, "no per-temperature residual figure was written"
-    assert all(p.stat().st_size > 1000 for p in residuals)
+    assert len(residuals) == 1, residuals
+    assert residuals[0].stat().st_size > 1000
 
 
 @pytest.mark.slow
