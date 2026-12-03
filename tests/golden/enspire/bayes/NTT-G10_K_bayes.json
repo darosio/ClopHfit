@@ -12,6 +12,7 @@
     "csv_f": "G10.csv",
     "draws": 200,
     "export": "auto",
+    "free_k": true,
     "global_average_repeats": false,
     "global_boot": 0,
     "global_strata": "none",

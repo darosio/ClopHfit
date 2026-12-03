@@ -275,18 +275,21 @@ def test_read_u_vol_accepts_a_table_that_matches_the_note(tmp_path: object) -> N
 
 
 def test_observed_fraction_is_normalised_per_well() -> None:
-    """Each well is divided by the mean control amplitude of its replicate.
+    """Each well is divided by its *own* zero-chloride amplitude.
 
-    That makes the fraction free of the per-channel brightness and of the
-    plate background, which is what lets the ladder panel put wells of
-    different loading on one axis. The reference is the mean over the control
-    replicates, not over channels: the channels carry different brightness and
-    averaging them would fold the spectral shape into the reference.
+    A well is the same aliquot at every condition, so its own control amplitude
+    is the reference that makes the panel a fraction: q(0) = 1 for every well,
+    whatever its loading. Dividing by the group mean instead leaves each well
+    scaled by its loading relative to its siblings (the spread the model reports
+    as `sigma_protein`), so a well loaded 10 % higher sat at q(0) = 1.1 - not a
+    fraction, and it read as a worse fit than it is. The loading scatter belongs
+    in `sigma_protein` and in the spectra panel, not on the fraction axis.
     """
     from clophfit.prenspire.runs.quench import (  # ruff: ignore[import-outside-top-level]
         _observed_fraction,  # ruff: ignore[import-private-name]
     )
 
+    # well 0 at unit loading, well 1 at exactly twice the loading, same chemistry
     d = QuenchData(
         y=np.array([
             [[1.0, 0.5], [2.0, 1.0]],
@@ -296,12 +299,15 @@ def test_observed_fraction_is_normalised_per_well() -> None:
     )
     q = _observed_fraction(d)
     assert q.shape == (2, 2)
-    # each well is the mean over channels of y / (control mean of that
-    # channel), so the controls need not come out at exactly 1 when the two
-    # replicate columns differ
-    ref = d.y[0].mean(axis=0)
-    assert np.allclose(q, (d.y / ref).mean(axis=-1))
-    assert np.allclose(q[1, 1], 1.0)
+    # both wells start at exactly 1 despite a twofold loading difference
+    assert np.allclose(q[0], 1.0), q[0]
+    # one well's channels both halve -> 0.5; the fixture's other well has a
+    # channel that does not quench, so it lands at the mean of its channels
+    assert np.allclose(q[1, 0], 0.5), q
+    assert np.allclose(q[1, 1], 0.75), q
+    # scaling one well's loading changes nothing: the fraction is per well
+    doubled = d._replace(y=d.y * np.array([[[1.0, 1.0], [2.0, 2.0]]]))
+    assert np.allclose(_observed_fraction(doubled), q), _observed_fraction(doubled)
 
 
 def test_quench_panels_writes_a_readable_figure(tmp_path: object) -> None:
@@ -552,6 +558,54 @@ def test_vanthoff_quench_figure_is_written(tmp_path: object) -> None:
     )
     assert out.exists()
     assert out.stat().st_size > 1000
+
+
+@pytest.mark.slow
+def test_vanthoff_quench_residual_plots_survive_the_shared_axis(
+    tmp_path: object,
+) -> None:
+    """``--residual-plots`` must work with the free-Kd joint fit.
+
+    The joint model's ``x_true`` lost its temperature axis when the dispensed
+    ladder became one vector, but the residual panel still asked for
+    ``x_true[:, :, temp_index]`` and then reshaped it to ``(draws, n_conc,
+    n_rep)`` - 18000 values into 27 cells. It raised *after* sampling, so the
+    fit was paid for twice and no figure was ever written: the CLI could not run
+    ``vanthoff-quench-bayes --residual-plots`` at all.
+    """
+    from pathlib import Path  # ruff: ignore[import-outside-top-level]
+
+    from clophfit.prenspire import EnspireFile  # ruff: ignore[import-outside-top-level]
+    from clophfit.prenspire.runs.quench import (  # ruff: ignore[import-outside-top-level]
+        run_vanthoff_quench_bayes,
+    )
+
+    data = Path(
+        "/home/dati/arslanbaeva/data/raw/titrations/L8_verification/NTT-A08_0_/Kd"
+    )
+    if not (data / "A08 Cl.csv").exists():
+        pytest.skip("the A08 Cl verification plate is not available")
+    out = Path(str(tmp_path))
+    table = run_vanthoff_quench_bayes(
+        EnspireFile(data / "A08 Cl.csv"),
+        data / "A08 Cl_note.csv",
+        out,
+        u_file=None,
+        buffer=True,
+        seed=0,
+        draws=150,
+        chains=2,
+        cores=1,
+        target_accept=None,
+        scans=("exc", "em420"),
+        residual_plots=True,
+    )
+    assert table.Kd.notna().all()
+    assert table.free_k.all()
+    assert next(out.glob("*_vanthoff_quench_bayes.pdf")).stat().st_size > 1000
+    residuals = list(out.glob("*_vanthoff_residuals.pdf"))
+    assert residuals, "no per-temperature residual figure was written"
+    assert all(p.stat().st_size > 1000 for p in residuals)
 
 
 @pytest.mark.slow
@@ -832,3 +886,27 @@ def test_scan_peak_drift_ignores_a_peak_at_the_scan_edge() -> None:
     rising = np.exp(-((lam - 700.0) ** 2) / 5.0e4)  # monotonically rising to the edge
     values = np.column_stack([rising * f for f in (0.3, 0.6, 1.0)])
     assert scan_peak_drift(lam, values, x) is None
+
+
+def test_per_channel_fraction_is_corrected_like_the_shared_one() -> None:
+    """Each channel gets the same two corrections as the shared fraction.
+
+    A ladder well is not the control well of its row and carries its own loading;
+    the per-channel panel divides the channels apart to show where a well is not
+    corroborated, so it has to remove that loading too, otherwise the channels
+    separate by the factor rather than by the chemistry.
+    """
+    from clophfit.prenspire.runs.quench import (  # ruff: ignore[import-outside-top-level]
+        _fraction_per_channel,  # ruff: ignore[import-private-name]
+    )
+
+    # row 0 = unit loading, row 1 = 2x loading; both wells quench to q = 0.5, so
+    # the 2x-loaded well's raw amplitude is 2x the unit-loaded one at 10 mM
+    y = np.array([[[1.0, 0.5], [1.0, 0.5]], [[0.5, 0.25], [1.0, 0.5]]])
+    d = QuenchData(y=y, conc=np.array([0.0, 10.0]))
+    protein = np.array([[1.0, 1.0], [1.0, 2.0]])  # the fitted factor per cell
+    q = _fraction_per_channel(d, protein)
+    assert q.shape == (2, 2, 2)
+    # both wells read 1 at zero chloride and 0.5 at 10 mM, per channel
+    assert np.allclose(q[:, 0, :], 1.0), q
+    assert np.allclose(q[:, 1, :], 0.5), q

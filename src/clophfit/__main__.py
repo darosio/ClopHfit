@@ -808,6 +808,7 @@ def _dry_run_validation(inputs: _DryRunInputs) -> None:
 @click.option("--quench-total-ul", type=float, default=202.0, show_default=True, help="For --method quench-bayes: final assay volume in uL, used only to derive --u-vol. The A08 plates dispensed 200 uL of salt mixture plus 2 uL of protein.")  # fmt: skip
 @click.option("--quench-stock", type=float, default=1000.0, show_default=True, help="For --method quench-bayes: NaCl stock concentration in mM, used only to derive --u-vol.")  # fmt: skip
 @click.option("--correct-loading/--no-correct-loading", "correct_loading", default=False, show_default=True, help="For --method vanthoff-global-bayes: divide each well's measured spectrum by its fitted protein factor before drawing the panels. Every well carries its own protein amount - on E08 the factors span 0.67-1.12, so two wells differ by 1.7x in every curve whatever their pH - and drawing them raw hides the isosbestic crossing both panels mark. Off by default because it changes the panels' units from the measured fluorescence to per-unit-protein.")  # fmt: skip
+@click.option("--free-kd/--no-free-kd", "free_k", default=True, show_default=True, help="For --method vanthoff-quench-bayes: fit one Kd per temperature instead of tying the temperatures with a single van't Hoff line, and derive dH and dS from the Kd draws. The temperatures still share what the plate actually shares - one protein factor per well and one dispensed chloride ladder - because the same wells are read at each temperature. On by default: at a pair of temperatures the line is the same two-parameter model, so the Kd is identical and the line only adds an assumption about the spacing. --no-free-kd restores it for comparison.")  # fmt: skip
 @click.option("--quench-spectra", is_flag=True, help="For --method quench-bayes: fit the full-resolution variant (one background and amplitude per wavelength, profiled out) instead of one amplitude per channel. It costs a few seconds rather than one and is diagnostic only: the scans' peaks do not shift with chloride, so it does not change Kd, and it reads the same two channels.")  # fmt: skip
 @click.option("--robust/--no-robust", "robust", default=True, show_default=True, help="For --method bayes: Student-t (nu = 3) likelihood, which down-weights outliers; --no-robust gives a plain Normal, i.e. maximum likelihood with the latent axis still on.")  # fmt: skip
 @click.option("--bayes-screen", type=str, default=None, help="For --method bayes: point screen applied to the readouts before sampling, in the --screen form (e.g. studentized:0.05:5). A well flagged in any band is dropped from every band, so the posterior and the band fit see the same wells and the latent axis stays shared. Off by default: --robust instead down-weights outliers, which is not the same as deleting them.")  # fmt: skip
@@ -968,6 +969,7 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
     global_strata: str,
     global_average_repeats: bool,
     vanthoff_no_well_scale: bool,
+    free_k: bool,
     global_qc: float | None,
     inspect: bool,
     residual_plots: bool,
@@ -1053,6 +1055,12 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
         )
     if vanthoff_no_well_scale and method != "vanthoff-global":
         ctx.fail("--vanthoff-no-well-scale applies only to --method vanthoff-global")
+    if not free_k and method != "vanthoff-quench-bayes":
+        ctx.fail(
+            "--no-free-kd selects the van't Hoff line of --method "
+            "vanthoff-quench-bayes; the other methods have no joint model whose "
+            "K could be tied"
+        )
     if global_average_repeats and (
         method != "vanthoff-global"
         or global_boot <= 0
@@ -1169,6 +1177,27 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
             f"--no-robust selects the likelihood of --method bayes only "
             f"(got --method {method}); the whole-spectrum and van't Hoff "
             "posteriors are fixed at a Normal likelihood"
+        )
+    if correct_loading and method in {"quench-bayes", "vanthoff-quench-bayes"}:
+        ctx.fail(
+            "--correct-loading divides each well's spectrum by its fitted "
+            "protein factor, and only --method vanthoff-global-bayes draws "
+            "that correction; the quenching figures already normalise each "
+            "well's fraction at its own zero-chloride amplitude, which removes "
+            "the same loading, and their spectra panel is not corrected"
+        )
+    if (
+        correct_loading
+        and method != "vanthoff-global-bayes"
+        and method
+        not in {
+            "quench-bayes",
+            "vanthoff-quench-bayes",
+        }
+    ):
+        ctx.fail(
+            f"--correct-loading draws the per-well loading correction of "
+            f"--method vanthoff-global-bayes (got --method {method})"
         )
     if correct_loading and iso is not None:
         # Both estimate the same per-well scale. Dividing by the isosbestic
@@ -1354,6 +1383,7 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
                 residual_plots=residual_plots,
                 total_ul=quench_total_ul,
                 stock_mmol=quench_stock,
+                free_k=free_k,
             )
             stem = Path(note_f).name.removesuffix("_note.csv")
             table.to_csv(Path(out) / f"{stem}_K_vanthoff_quench_bayes.csv", index=False)

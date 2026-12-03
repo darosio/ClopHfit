@@ -507,7 +507,15 @@ def run_quench_bayes(  # ruff: ignore[too-many-arguments]
                 trace=trace,
                 u_vol=u_vol,
                 wells=ladder_wells,
-                per_channel=_fraction_per_channel(ladder),
+                per_channel=_fraction_per_channel(
+                    ladder,
+                    np.median(
+                        np.asarray(post["protein_factor"].values).reshape(
+                            -1, ladder.n_conc, ladder.n_rep
+                        ),
+                        axis=0,
+                    ),
+                ),
             )
         runs.append(
             QuenchRun(
@@ -561,13 +569,29 @@ def _write_quench_figure(
                 path,
                 title=f"{name} at {temp}",
                 conc=ladder.conc,
-                q_obs=_observed_fraction(ladder),
+                q_obs=_observed_fraction(
+                    ladder,
+                    np.median(
+                        np.asarray(post["protein_factor"].values).reshape(
+                            -1, ladder.n_conc, ladder.n_rep
+                        ),
+                        axis=0,
+                    ),
+                ),
                 kd=kd,
                 sigma_protein=np.asarray(post["sigma_protein"].values).ravel(),
                 x_true=np.asarray(post["x_true"].values).reshape(
                     -1, ladder.n_conc, ladder.n_rep
                 ),
-                per_channel=_fraction_per_channel(ladder),
+                per_channel=_fraction_per_channel(
+                    ladder,
+                    np.median(
+                        np.asarray(post["protein_factor"].values).reshape(
+                            -1, ladder.n_conc, ladder.n_rep
+                        ),
+                        axis=0,
+                    ),
+                ),
                 wells=label_wells,
                 spectra=scan_spectra,
                 diagnostics=diagnostics,
@@ -578,12 +602,17 @@ def _write_quench_figure(
     return path
 
 
-def _fraction_per_channel(ladder: QuenchData) -> ArrayF:
+def _fraction_per_channel(ladder: QuenchData, protein: ArrayF | None = None) -> ArrayF:
     """Unquenched fraction from each channel on its own.
 
-    The shared fraction is what the model fits; these are what each channel
-    would give alone. Where they separate for a well, that well's fraction is
-    not corroborated and the protein factor is carrying the difference.
+    The shared fraction is what the model fits; these are what each channel would
+    give alone. Where they separate for a well, that well's fraction is not
+    corroborated and the protein factor is carrying the difference.
+
+    The same two corrections as the shared fraction apply, per channel: the
+    reference is that channel's own zero-chloride cell of the well's row, and
+    ``protein`` divides out the ladder well's loading (see
+    :func:`_observed_fraction`).
     """
     y = np.asarray(ladder.y, dtype=np.float64)
     if y.shape[-1] == 0:
@@ -596,21 +625,60 @@ def _fraction_per_channel(ladder: QuenchData) -> ArrayF:
         if ladder.present is None
         else np.asarray(ladder.present, dtype=bool)
     )
+    group = (
+        y[0][present[0]].mean(axis=0)
+        if present[0].any()
+        else np.ones(y.shape[-1], dtype=np.float64)
+    )
+    prof = None if protein is None else np.asarray(protein, dtype=np.float64)
+    ratio = (
+        None
+        if prof is None
+        else np.where(prof > 0, prof[:1] / np.maximum(prof, _ZERO_TOL), 1.0)
+    )
     out = np.full((y.shape[-1], y.shape[0], y.shape[1]), np.nan)
     for k in range(y.shape[-1]):
-        ref_cells = y[0, present[0], k]
-        ref = float(ref_cells.mean()) if ref_cells.size else 0.0
-        scale = ref if abs(ref) > _ZERO_TOL else 1.0
-        out[k][present] = (y[:, :, k] / scale)[present]
+        # the row's own control cell for this channel, falling back to the group
+        # mean when the row has no control well
+        ref = np.asarray(y[0, :, k], dtype=np.float64)
+        ref = np.where(np.isfinite(ref), ref, group[k])
+        scale = np.where(np.abs(ref) > _ZERO_TOL, ref, 1.0)
+        vals = y[:, :, k] / scale[None, :]
+        if ratio is not None:
+            vals *= ratio
+        out[k][present] = vals[present]
     return np.asarray(out, dtype=np.float64)
 
 
-def _observed_fraction(ladder: QuenchData) -> ArrayF:
-    """Unquenched fraction per well, from the zero-chloride mean amplitude.
+def _observed_fraction(ladder: QuenchData, protein: ArrayF | None = None) -> ArrayF:
+    """Unquenched fraction per well, free of that well's protein amount.
 
-    Each well is divided by its own channel amplitudes at zero chloride, so the
-    fraction is free of the per-channel brightness and of the plate background
-    the model estimates separately.
+    A well is the same aliquot at every chloride condition, so its own
+    zero-chloride amplitude is the natural reference: dividing by it removes that
+    well's protein amount, its path length and the per-channel brightness at
+    once, leaving the fraction the model fits. The earlier version divided by the
+    *mean* of the zero-chloride wells, so every point still carried its own well's
+    loading deviation from that mean - the 3-5 % spread the model reports as
+    ``sigma_protein`` - and a well that was simply loaded higher sat off the
+    fitted curve as if the fit were worse than it is. The docstring already
+    promised the per-well reference; the code now does it.
+
+    Parameters
+    ----------
+    ladder : QuenchData
+        ``(condition, replicate, channel)`` amplitudes.
+    protein : ArrayF | None
+        ``(n_conc, n_rep)`` fitted protein factor, when the caller wants the
+        plotted fraction corrected for each ladder well's own loading. A ladder
+        well is a different well from the controls of its row, so without this the
+        ratio carries that well's loading: on NTT at 37 C the 5-20 mM wells carry
+        factors 1.03-1.21 and sat above the curve by 0.14. ``None`` leaves the
+        raw ratio.
+
+    Returns
+    -------
+    ArrayF
+        ``(n_conc, n_rep)`` unquenched fraction, NaN in padding cells.
     """
     y = np.asarray(ladder.y, dtype=np.float64)
     if y.shape[-1] == 0:
@@ -620,11 +688,26 @@ def _observed_fraction(ladder: QuenchData) -> ArrayF:
         if ladder.present is None
         else np.asarray(ladder.present, dtype=bool)
     )
-    # average the reference over the zero-chloride wells that exist; a padded
-    # cell would otherwise drag it toward zero
-    ref = y[0][present[0]].mean(axis=0)
+    ref = np.asarray(y[0], dtype=np.float64)
+    group = (
+        y[0][present[0]].mean(axis=0)
+        if present[0].any()
+        else np.ones(y.shape[-1], dtype=np.float64)
+    )
+    ref = np.where(np.isfinite(ref), ref, group[None, :])
     safe = np.where(np.abs(ref) > _ZERO_TOL, ref, 1.0)
-    out = (y / safe).mean(axis=-1)
+    out = (y / safe[None, :, :]).mean(axis=-1)
+    if protein is not None:
+        # A ladder well is a DIFFERENT well from the zero-chloride wells of its
+        # row, so dividing by the row's control still leaves that well's own
+        # loading in the ratio. The model has estimated it: multiply by the
+        # control's factor over the well's own, which is exactly the ratio of
+        # loadings the measurement carries. Without this the wells loaded above
+        # the controls (5-20 mM on NTT at 37 C: factors 1.03-1.21) sit above the
+        # fitted curve by their loading.
+        prof = np.asarray(protein, dtype=np.float64)
+        ratio = np.where(prof > 0, prof[:1] / np.maximum(prof, _ZERO_TOL), 1.0)
+        out *= ratio
     return np.asarray(np.where(present, out, np.nan), dtype=np.float64)
 
 
@@ -650,9 +733,10 @@ def _plot_quench_residuals(  # ruff: ignore[too-many-arguments]
     def pick(name: str, shape: tuple[int, ...], *, per_temp: bool) -> np.ndarray:
         """One temperature's draws, or the shared posterior as it stands.
 
-        ``protein_factor`` is shared across temperatures by design, so it must
-        not be sliced; only the variables the model gives a temperature axis
-        (``x_true``, ``unquenched_fraction``) are selected.
+        ``protein_factor`` and ``x_true`` are shared across temperatures by
+        design - the wells are the same aliquots and the ladder was dispensed
+        once - so neither is sliced; only a variable the model gives a
+        temperature axis (``unquenched_fraction``) would be.
         """
         arr = np.asarray(post[name].values)
         if temp_index is not None and per_temp:
@@ -673,9 +757,17 @@ def _plot_quench_residuals(  # ruff: ignore[too-many-arguments]
         protein=pick(
             "protein_factor", (-1, ladder.n_conc, ladder.n_rep), per_temp=False
         ),
-        q_obs=_observed_fraction(ladder),
+        q_obs=_observed_fraction(
+            ladder,
+            np.median(
+                pick(
+                    "protein_factor", (-1, ladder.n_conc, ladder.n_rep), per_temp=False
+                ),
+                axis=0,
+            ),
+        ),
         kd=np.asarray(kd).ravel(),
-        x_true=pick("x_true", (-1, ladder.n_conc, ladder.n_rep), per_temp=True),
+        x_true=pick("x_true", (-1, ladder.n_conc, ladder.n_rep), per_temp=False),
         sigma_protein=np.asarray(post["sigma_protein"].values).ravel(),
         u_vol=u_vol,
         wells=wells,
@@ -749,6 +841,7 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments]
     residual_plots: bool = False,
     total_ul: float = DEFAULT_TOTAL_UL,
     stock_mmol: float = DEFAULT_STOCK_MM,
+    free_k: bool = True,
 ) -> pd.DataFrame:
     """Fit every sample's chloride ladders jointly across its temperatures.
 
@@ -757,6 +850,12 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments]
     van't Hoff relation - see
     :func:`clophfit.fitting.quench.fit_vanthoff_quench_bayes`, which also
     records why two temperatures cannot identify an enthalpy.
+
+    ``free_k`` is the model the table reports: one Kd per temperature, with dH
+    derived from those draws. At a pair of temperatures the line is the same
+    two-parameter model, so the Kd is unaffected; what differs is that nothing
+    is assumed about the spacing of the temperatures. ``free_k=False`` restores
+    the van't Hoff relation for comparison.
 
     Parameters
     ----------
@@ -790,6 +889,10 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments]
         Final assay volume, uL, for the derived uncertainty.
     stock_mmol : float
         Stock concentration, mM, for the derived uncertainty.
+    free_k : bool
+        Free one Kd per temperature instead of tying the temperatures with a
+        van't Hoff line; ``dH`` is then derived from the Kd draws. The default,
+        because at a pair the two parameterisations are the same model.
 
     Returns
     -------
@@ -854,9 +957,11 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments]
             channel_names=ladders[0].channel_names,
             present=(None if ladders[0].present is None else ladders[0].present),
         )
+        free_k_used = bool(free_k)
         trace = fit_vanthoff_quench_bayes(
             data,
             u_vol=u_vol,
+            free_k=free_k_used,
             seed=seed,
             draws=draws,
             chains=chains,
@@ -880,6 +985,10 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments]
         dh = np.asarray(trace.posterior["dH_J_mol"].values).ravel()
         ds = np.asarray(trace.posterior["dS_J_molK"].values).ravel()
         kd_t = np.asarray(trace.posterior["Kd_T"].values).reshape(-1, len(temps))
+        # the sampler's own verdict, so a reader can tell an interval from a
+        # chain that never moved (the table drops fits that fail this screen)
+        divergences = int(np.sum(np.asarray(trace.sample_stats["diverging"].values)))
+        ess = float(az.ess(trace, var_names=["A"])["A"])
         for k, temp in enumerate(temps):
             kd = kd_t[:, k]
             rows.append({
@@ -895,7 +1004,10 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments]
                 "n_conc": data.n_conc,
                 "n_rep": data.n_rep,
                 "n_channel": data.n_channel,
+                "free_k": bool(free_k_used),
                 "r_hat": float(az.rhat(trace, var_names=["A"])["A"]),
+                "ess_bulk": ess,
+                "n_div": divergences,
             })
             print(
                 f"{name} at {temp}: Kd {np.median(kd):.2f} mM "
@@ -937,7 +1049,12 @@ def _write_vanthoff_quench_figure(  # ruff: ignore[too-many-arguments]
     )
 
     post = trace.posterior  # type: ignore[attr-defined]
-    q_obs = np.stack([_observed_fraction(one) for one in ladders], axis=0)
+    post = trace.posterior  # type: ignore[attr-defined]
+    prof = np.median(
+        np.asarray(post["protein_factor"].values).reshape(-1, data.n_conc, data.n_rep),
+        axis=0,
+    )
+    q_obs = np.stack([_observed_fraction(one, prof) for one in ladders], axis=0)
     kd_t = np.asarray(post["Kd_T"].values).reshape(-1, len(ladders))
     plot_vanthoff_quench(
         path,
@@ -954,7 +1071,7 @@ def _write_vanthoff_quench_figure(  # ruff: ignore[too-many-arguments]
         b_draws=np.asarray(post["B"].values).ravel(),
         sigma_protein=np.asarray(post["sigma_protein"].values).ravel(),
         x_true=np.asarray(post["x_true"].values).reshape(
-            -1, len(ladders), ladders[0].n_conc, ladders[0].n_rep
+            -1, ladders[0].n_conc, ladders[0].n_rep
         ),
     )
     plt.close("all")
@@ -968,7 +1085,7 @@ def _write_vanthoff_quench_figure(  # ruff: ignore[too-many-arguments]
                 temp_index=k,
                 u_vol=u_vol,
                 wells=wells,
-                per_channel=_fraction_per_channel(one),
+                per_channel=_fraction_per_channel(one, prof),
                 background=(
                     None
                     if "background" not in post

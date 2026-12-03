@@ -83,6 +83,7 @@ import pymc as pm  # type: ignore[import-untyped]
 import pytensor.tensor as pt
 
 from clophfit.fitting.bayes_config import NUTS_SAMPLER
+from clophfit.fitting.thermo import vanthoff_weights
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -101,6 +102,14 @@ PROTEIN_SD_PRIOR = 0.10
 _MIN_CONC = 2
 #: A van't Hoff slope needs a pair of temperatures.
 MIN_TEMPS = 2
+#: Bounds of a free per-temperature log10 Kd, in mM. Wide enough for a weak
+#: binder on a 0-1000 mM ladder, tight enough that a temperature which the data
+#: do not constrain cannot wander onto a value that means nothing.
+_LOG10_KD_BOUNDS = (-4.0, 8.0)
+#: Log grid for the least-squares centre of the free-K prior, four decades each
+#: side of the geometric middle of the ladder.
+_KD_CENTRE_DECADES = 4.0
+_KD_CENTRE_POINTS = 401
 #: A (condition, replicate, wavelength) cube has three axes.
 _CUBE_NDIM = 3
 #: The only other accepted layout is a (well, wavelength) matrix.
@@ -969,6 +978,68 @@ class VanthoffQuenchData(NamedTuple):
         return int(self.y.shape[3])
 
 
+def _ls_log10_kd(y: ArrayF, conc: ArrayF, present: ArrayF | None) -> ArrayF:
+    """Per-temperature least-squares Kd, in log10 mM, as a prior centre.
+
+    The amplitudes and the background are profiled out: for a trial Kd the
+    unquenched fraction ``q`` is fixed, and one channel's ladder is a two-
+    parameter regression of its amplitude against ``q``. The residual sum is
+    then a one-dimensional function of Kd, evaluated on a log grid four decades
+    either side of the geometric middle of the ladder.
+
+    This is not a substitute for the posterior - it shares no loading across
+    wells, ignores the volumetric error and returns one number per temperature -
+    but it is the right order of magnitude and costs nothing, which is all a
+    weak prior needs.
+
+    Parameters
+    ----------
+    y : ArrayF
+        ``(n_temp, n_conc, n_rep, n_channel)`` amplitudes.
+    conc : ArrayF
+        ``(n_conc,)`` nominal chloride, mM, zero first.
+    present : ArrayF | None
+        ``(n_conc, n_rep)`` mask; ``None`` for a full grid.
+
+    Returns
+    -------
+    ArrayF
+        ``(n_temp,)`` log10 Kd per temperature.
+    """
+    positive = np.asarray(conc[1:], dtype=np.float64)
+    middle = float(np.sqrt(positive.min() * positive.max()))
+    grid = np.logspace(
+        np.log10(middle) - _KD_CENTRE_DECADES,
+        np.log10(middle) + _KD_CENTRE_DECADES,
+        _KD_CENTRE_POINTS,
+    )
+    mask = None if present is None else np.asarray(present) > 0
+    out = np.empty(y.shape[0], dtype=np.float64)
+    for t in range(y.shape[0]):
+        rss = np.empty(grid.size, dtype=np.float64)
+        for g, kd in enumerate(grid):
+            rss[g] = _profiled_rss(y[t], kd / (kd + np.asarray(conc)), mask)
+        out[t] = np.log10(grid[int(np.argmin(rss))])
+    return out
+
+
+def _profiled_rss(y_t: ArrayF, q: ArrayF, mask: np.ndarray | None) -> float:
+    """Residual sum of squares of one temperature with the amplitudes removed."""
+    total = 0.0
+    for c in range(y_t.shape[-1]):
+        values = y_t[..., c]
+        q_wells = np.broadcast_to(q[:, None], values.shape)
+        yv = values.ravel() if mask is None else values[mask]
+        qv = q_wells.ravel() if mask is None else q_wells[mask]
+        if yv.size <= 2:  # ruff: ignore[magic-value-comparison] - two regressors
+            return np.inf
+        design = np.column_stack([np.ones_like(qv), qv])
+        coef = np.linalg.lstsq(design, yv, rcond=None)[0]
+        resid = yv - design @ coef
+        total += float(resid @ resid)
+    return total
+
+
 def fit_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-statements]
     data: VanthoffQuenchData,
     *,
@@ -979,6 +1050,7 @@ def fit_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
     protein_sd_prior: float = PROTEIN_SD_PRIOR,
     stock_sd: float = STOCK_SD,
     mix_sd: float = MIX_SD,
+    free_k: bool = False,
     seed: int = 0,
     draws: int = 2000,
     chains: int = 4,
@@ -1009,6 +1081,13 @@ def fit_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
     temperature jump - and ``b(l)`` is shared, since the plate background is a
     property of the readout. ``Kd`` is in mM, and both it and ``x`` are handled
     on the log scale so positivity is structural.
+
+    ``free_k`` drops the van't Hoff line: each temperature gets its own Kd, with
+    a weak prior centred on that temperature's least-squares Kd, and ``A``,
+    ``B``, ``dH`` and ``dS`` are derived from the Kd draws afterwards with the
+    chloride sign convention (see :mod:`clophfit.fitting.thermo`). The two reads
+    then share the wells, their loading and the dispensed chloride ladder, and
+    tie nothing the experiment did not tie.
 
     Parameters
     ----------
@@ -1048,6 +1127,10 @@ def fit_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
         10 % of its own emission returns 10.9, in line with the rest. The
         excitation and 420 nm-emission scans do not need it (their fitted bound
         amplitude is -0.018 and -0.003, i.e. zero).
+    free_k : bool
+        Free one Kd per temperature instead of tying the temperatures with
+        the van't Hoff line ``A + B (1/T - m)``; ``dH`` and ``dS`` are then
+        derived from the Kd draws.
     seed : int
         Seed; a fixed seed reproduces the posterior.
     draws : int
@@ -1122,26 +1205,48 @@ def fit_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
         )
         protein = pm.Deterministic("protein_factor", pt.exp(log_protein))
         delta_stock = pm.Normal("delta_stock", mu=0.0, sigma=stock_sd)
+        # The ladder was dispensed once and the same well is read at every
+        # temperature, so its mixing and dispensing error is *one* draw, not a
+        # fresh one per temperature. A per-temperature axis lets a pipetting
+        # difference between two reads pose as a Kd difference, which is
+        # precisely what the joint fit exists to separate.
         delta_mix = pm.Normal(
-            "delta_mix", mu=0.0, sigma=mix_sd, shape=(n_temp, n_conc - 1, n_rep)
+            "delta_mix", mu=0.0, sigma=mix_sd, shape=(n_conc - 1, n_rep)
         )
         delta_vol = pm.Normal(
             "delta_vol",
             mu=0.0,
-            sigma=rel[None, :, None],
-            shape=(n_temp, n_conc - 1, n_rep),
+            sigma=rel[:, None],
+            shape=(n_conc - 1, n_rep),
         )
-        x_pos = positive[None, :, None] * pt.exp(
+        x_pos = positive[:, None] * pt.exp(
             delta_stock + delta_mix + delta_vol
-        )  # (T, C-1, R)
-        zeros = pt.zeros((n_temp, 1, n_rep))
-        x_true = pt.concatenate([zeros, x_pos], axis=1)  # type: ignore[no-untyped-call]
+        )  # (C-1, R)
+        zeros = pt.zeros((1, n_rep))
+        x_true = pt.concatenate([zeros, x_pos], axis=0)  # type: ignore[no-untyped-call]
         pm.Deterministic("x_true", x_true)
-        # pKd(T) = A + B (1/T - m), the van't Hoff relation
-        log_kd0 = np.log10(kd_center)
-        a = pm.Normal("A", mu=log_kd0, sigma=kd_sd)
-        b = pm.Normal("B", mu=0.0, sigma=slope_sd)
-        pka = a + b * centred  # (T,)
+        if free_k:
+            # One Kd per temperature. At two temperatures this is again the
+            # two-point difference; from three on the line below is a fit to
+            # the per-temperature estimates rather than an assumption.
+            centres = _ls_log10_kd(ys, conc, data.present)
+            pka = pm.Truncated(
+                "log10Kd_T",
+                pm.Normal.dist(mu=centres, sigma=kd_sd, shape=(n_temp,)),
+                lower=_LOG10_KD_BOUNDS[0],
+                upper=_LOG10_KD_BOUNDS[1],
+            )
+            w, _w0 = vanthoff_weights(centred, m_inv)
+            b = pm.Deterministic("B", pt.dot(pka, w))  # type: ignore[no-untyped-call]
+            # the constant at the mean inverse temperature: the least-squares
+            # line through the per-temperature draws passes through their mean
+            a = pm.Deterministic("A", pt.mean(pka))  # type: ignore[no-untyped-call]
+        else:
+            # pKd(T) = A + B (1/T - m), the van't Hoff relation
+            log_kd0 = np.log10(kd_center)
+            a = pm.Normal("A", mu=log_kd0, sigma=kd_sd)
+            b = pm.Normal("B", mu=0.0, sigma=slope_sd)
+            pka = a + b * centred  # (T,)
         kd = pm.Deterministic("Kd_T", pt.power(10.0, pka))  # type: ignore[no-untyped-call]
         # B is a log10 slope against 1/T, so -ln10 R B is already in J/mol;
         # multiplying by 1000 again would inflate dH a thousandfold. Same
@@ -1151,7 +1256,7 @@ def fit_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
         background = pm.HalfNormal("background", sigma=0.05, shape=n_channel)
         amplitude = pm.HalfNormal("amplitude", sigma=1.0, shape=(n_temp, n_channel))
         sigma_obs = pm.HalfNormal("sigma_obs", sigma=0.1, shape=n_channel)
-        q = kd[:, None, None] / (kd[:, None, None] + x_true)
+        q = kd[:, None, None] / (kd[:, None, None] + x_true[None, :, :])
         pm.Deterministic("unquenched_fraction", q)
         mu = (
             background[None, None, None, :]

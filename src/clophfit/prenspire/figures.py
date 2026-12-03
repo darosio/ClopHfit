@@ -1409,7 +1409,7 @@ def _draw_group(  # ruff: ignore[complex-structure, too-many-branches, too-many-
     ax.set_anchor("C")  # square and centred in its (narrower) column
 
 
-def plot_quench_panels(  # ruff: ignore[too-many-arguments, too-many-statements]
+def plot_quench_panels(  # ruff: ignore[too-many-arguments, too-many-statements, too-many-branches]
     path: Path,
     *,
     title: str,
@@ -1566,7 +1566,18 @@ def plot_quench_panels(  # ruff: ignore[too-many-arguments, too-many-statements]
     )
     protein_ax.legend(fontsize=8)
     sig = float(np.median(sigma_protein))
-    protein_ax.set_xlabel("well (zero-Cl controls first, green)")
+    # name the wells when the caller passed them in the ladder's own
+    # (condition, replicate) order: the panel is per well, and an index is not a
+    # well. Padding cells carry an empty label and are dropped.
+    if wells and len(wells) == xpos.size:
+        order = np.argsort(flat_med, kind="stable")
+        protein_ax.set_xticks(xpos[order])
+        protein_ax.set_xticklabels(
+            [str(wells[i]) for i in order], rotation=90, fontsize=5
+        )
+        protein_ax.set_xlabel("well, sorted by fitted factor (controls green)")
+    else:
+        protein_ax.set_xlabel("well (zero-Cl controls first, green)")
     protein_ax.set_ylabel("relative protein factor")
     protein_ax.set_title(
         f"protein loading: sigma = {sig:.4f} "
@@ -1904,7 +1915,9 @@ def plot_vanthoff_quench(  # ruff: ignore[too-many-arguments]
     wells : Sequence[str]
         Well label per replicate.
     x_true : np.ndarray | None
-        ``(n_draw, n_temp, n_conc, n_rep)`` latent chloride.
+        ``(n_draw, n_conc, n_rep)`` latent chloride. The ladder was dispensed
+        once, so one axis serves every temperature and this is not indexed by
+        temperature.
     pdf : PdfPages | None
         An open writer to append to.
 
@@ -1943,7 +1956,7 @@ def plot_vanthoff_quench(  # ruff: ignore[too-many-arguments]
             conc,
             q_obs[r],
             kd_t[:, r],
-            x_true=None if x_true is None else x_true[:, r],
+            x_true=x_true,
             per_channel=None,
             wells=wells,
             title=f"{temps[r]} C",
