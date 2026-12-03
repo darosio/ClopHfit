@@ -482,6 +482,42 @@ def fit_spectra_vanthoff_global_boot(  # ruff: ignore[too-many-arguments]
     )
 
 
+def _nuts_sampler_kwargs(
+    sampler: str,
+    explicit: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Sampler settings for the joint pH model, defaulting to a low-rank mass matrix.
+
+    The joint model's posterior is a narrow ridge: the two temperatures' K are
+    nearly redundant with the shared well loading, and each whole scan adds two
+    species blocks whose coefficients trade off against the fraction. With
+    nutpie's diagonal mass matrix the sampler needed 12 gradient evaluations per
+    draw on average and hit the tree-depth cap constantly, so few draws were
+    effectively independent. A low-rank mass matrix fits that ridge.
+
+    Measured on the A11 pKa joint fit (two temperatures, two whole scans,
+    ``species_min=0``, partial-anchored axis):
+
+    =========================  ========  ========  =======
+    adaptation                 max R-hat  min ESS   cost
+    =========================  ========  ========  =======
+    ``diag``, 1000 x 2          1.076        38      63 s
+    ``low_rank``, 1000 x 2      1.015       231     114 s
+    ``low_rank``, 2000 x 4      1.000      5079     190 s
+    =========================  ========  ========  =======
+
+    K is unchanged between them (7.843 against 7.844 pH at 20 C), so this is a
+    sampler choice, not a model change. The single-scan fit improves too (bulk
+    ESS 151 to 729 at 1000 x 2, and faster, because trajectories stop hitting
+    the cap). The setting is nutpie's, so it is only passed to that backend; an
+    explicit ``sampler_kwargs`` always wins.
+    """
+    kwargs = dict(explicit or {})
+    if sampler == "nutpie" and "adaptation" not in kwargs:
+        kwargs["adaptation"] = "low_rank"
+    return kwargs
+
+
 def fit_spectra_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-statements, too-many-branches, complex-structure]
     groups: Mapping[str, _VanthoffGroup],
     *,
@@ -492,6 +528,7 @@ def fit_spectra_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-m
     x_groups: Mapping[str, Sequence[int]] | None = None,
     well_keys: Mapping[str, Sequence[str]] | None = None,
     free_k: bool = False,
+    sampler_kwargs: Mapping[str, Any] | None = None,
     seed: int = 0,
     draws: int = 1000,
     chains: int = 4,
@@ -786,6 +823,7 @@ def fit_spectra_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-m
             # NUTS_SAMPLER ignores it (PyMC warns, nutpie uses its own). Passing
             # it would suggest a control the backend does not honour.
             nuts_sampler=NUTS_SAMPLER,
+            nuts_sampler_kwargs=_nuts_sampler_kwargs(NUTS_SAMPLER, sampler_kwargs),
             progressbar=False,
             return_inferencedata=True,
         )

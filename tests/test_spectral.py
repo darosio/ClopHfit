@@ -1127,6 +1127,32 @@ def test_well_column_order_groups_replicates() -> None:
     assert ordered[3:] == ["A03", "B03", "C03"]
 
 
+def test_joint_model_defaults_to_a_low_rank_mass_matrix_on_nutpie() -> None:
+    """The joint pH posterior is a ridge; a diagonal mass matrix cannot follow it.
+
+    Measured on the A11 pKa two-temperature, two-scan fit: diagonal adaptation
+    gave R-hat 1.08 and bulk ESS 38 where low-rank gave 1.015 and 231, with K
+    unchanged. The default must be that, must not reach a non-nutpie backend,
+    and must yield to an explicit setting.
+    """
+    from clophfit.fitting.spectral import (  # ruff: ignore[import-outside-top-level]
+        _nuts_sampler_kwargs,  # ruff: ignore[import-private-name]
+    )
+
+    assert _nuts_sampler_kwargs("nutpie", None) == {"adaptation": "low_rank"}
+    assert _nuts_sampler_kwargs("nutpie", {}) == {"adaptation": "low_rank"}
+    # an explicit adaptation wins, and other settings survive
+    assert _nuts_sampler_kwargs("nutpie", {"adaptation": "diag"}) == {
+        "adaptation": "diag"
+    }
+    assert _nuts_sampler_kwargs("nutpie", {"maxdepth": 12}) == {
+        "adaptation": "low_rank",
+        "maxdepth": 12,
+    }
+    # PyMC's own NUTS does not know this setting
+    assert _nuts_sampler_kwargs("pymc", None) == {}
+
+
 def test_joint_residual_document_puts_shared_panels_first(tmp_path: Path) -> None:
     """One document per sample: shared loading and axis, then a page per temperature.
 

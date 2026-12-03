@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _MIN_TEMPERATURES = 2
+#: More whole scans per well than this makes the joint pH sampler very hard.
+_SINGLE_SCAN = 1
 _MIN_BOOT_DRAWS = 2
 
 
@@ -219,6 +221,34 @@ def _new_thermo(  # ruff: ignore[too-many-arguments]
         thermo["upper_errors"] = []
         thermo["enthalpy_interval"] = enthalpy_interval
     return thermo
+
+
+def _warn_on_several_scans(
+    sample: str, n_scans: int, messages: list[EnspireMessage]
+) -> None:
+    """Warn that fitting more than one whole scan per well is hard on the sampler.
+
+    Not a refusal: several whole scans of one well are a legitimate model, each
+    with its own species block and noise. But the joint pH sampler gets much
+    harder with each one. On A11 pKa at 4000 x 4 the two-scan fit failed its
+    interval screen (R-hat 1.6, bulk ESS 7) where the excitation scan alone
+    mixed cleanly (bulk ESS ~170 at 500 x 2), and that is worth saying before
+    minutes of sampling rather than after.
+    """
+    if n_scans <= _SINGLE_SCAN:
+        return
+    messages.append(
+        EnspireMessage(
+            "warning",
+            f"vanthoff-global-bayes: {sample} is fitted from {n_scans} whole scans "
+            "per temperature; each adds two species blocks and its own noise to the "
+            "joint sampler, and mixing degrades sharply (on A11 pKa the two-scan fit "
+            "failed its screen at 4000 x 4 where the excitation scan alone mixed "
+            "cleanly). Use --scan exc unless the second readout is needed; with "
+            "several scans the free axis (--x-pool free) also samples far better "
+            "than the anchored one (bulk ESS 4810 against 7 at 4000 x 4)",
+        )
+    )
 
 
 def _finish(  # ruff: ignore[too-many-arguments]
@@ -606,6 +636,7 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
             x_sigma=x_sigma,
             messages=messages,
         )
+        _warn_on_several_scans(sample, len(inputs[entries[0][0]][2]), messages)
         joint = fit_spectra_vanthoff_global(inputs)
         pool_groups = {
             key: well_groups(list(panel.wells or ())) if x_groups == "column" else None
