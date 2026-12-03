@@ -16,6 +16,7 @@ from clophfit.fitting.spectral import (
     fit_spectra_vanthoff_global_bayes,
     fit_spectra_vanthoff_global_boot,
 )
+from clophfit.fitting.thermo import LINE_TEST_TEMPS
 from clophfit.prenspire import EnspireFile, Note
 from clophfit.prenspire.figures import (
     plot_global_temperature_panels,
@@ -544,14 +545,22 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
     correct_loading: bool = False,
     x_pool: str = "free",
     x_groups: str = "column",
+    free_k: bool | None = None,
     provenance: Mapping[str, object] | None = None,
 ) -> EnspireRunResult[GlobalVanthoffSummary]:
-    """Sample the joint raw-spectrum van't Hoff model and write its summary.
+    """Sample the joint raw-spectrum model and write its summary.
 
     ``residual_plots`` writes, per sample and temperature, the per-well
     amplitude the fit inferred - the ``well_scale`` the whole-spectrum model
     shares with the quenching one, one number per well and free per
     temperature.
+
+    ``free_k`` drops the van't Hoff line in favour of one free pKa per
+    temperature, deriving dH and dS from those draws. ``None`` decides per
+    sample: on for three or more temperatures, where the line is a testable
+    constraint, and off for a two-temperature pair, where the two
+    parameterisations are the same two-parameter model and the line is the
+    more efficient way to write it.
     """
     before, note, stem, by_sample, _spectral_table = _prepare(
         ef,
@@ -593,6 +602,9 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
             key: well_groups(list(panel.wells or ())) if x_groups == "column" else None
             for key, panel in entries
         }
+        # two temperatures cannot test a line they are equivalent to; three or
+        # more can, so the line is only imposed where it is a claim
+        free_k_used = len(entries) >= LINE_TEST_TEMPS if free_k is None else free_k
         trace = fit_spectra_vanthoff_global_bayes(
             inputs,
             x_sigmas=x_sigmas,
@@ -600,6 +612,7 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
             species_min=species_min,
             x_pool=cast("Any", x_pool),
             x_groups=cast("Any", pool_groups),
+            free_k=free_k_used,
             seed=seed,
             draws=draws,
             chains=chains,
@@ -691,6 +704,7 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
                 "dS_hdi97": float(np.quantile(ds, 0.97)),
                 "x_sigma": x_sigmas[key],
                 "n": panel.fit.n_wells,
+                "free_k": bool(free_k_used),
                 "r_hat": float(az.rhat(trace, var_names=[f"K_{temp}"])[f"K_{temp}"]),
                 "ess_bulk": float(az.ess(trace, var_names=[f"K_{temp}"])[f"K_{temp}"]),
                 **posterior_columns(diag),

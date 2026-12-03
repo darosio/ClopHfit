@@ -56,6 +56,7 @@ from clophfit.clophfit_types import ArrayF
 from clophfit.fitting.bayes import XPool, create_x_true_pooled
 from clophfit.fitting.bayes_config import NUTS_SAMPLER
 from clophfit.fitting.models import binding_1site, kd_bounds
+from clophfit.fitting.thermo import vanthoff_weights
 
 SpeciesInit = Literal["edges", "iterated", "prefit"]
 
@@ -74,6 +75,11 @@ _AMPLITUDE_ITERATIONS = 50
 _AMPLITUDE_TOL = 1e-7
 _MIN_GLOBAL_WELLS = 4
 _MIN_GLOBAL_TEMPS = 2
+#: Prior SD of a free per-temperature constant, in pH (pKa) or log10 Kd units.
+#: Weak on purpose: it centres the sampler on that temperature's least-squares
+#: K so a two-temperature pair does not wander apart while it explores, and it
+#: lets the data move K where the data disagree.
+_FREE_K_SD = 1.0
 
 
 @dataclass(frozen=True)
@@ -211,6 +217,21 @@ def _vanthoff_start(
         deg=1,
     )
     return float(intercept), float(slope)
+
+
+def _vanthoff_free_k_centre(
+    groups: Mapping[str, _VanthoffGroup],
+    temp: str,
+    *,
+    is_ph: bool,
+) -> float:
+    """Return that temperature's own least-squares K, in log10 units."""
+    for group_temp, _x, _spectra, _kind, fit in groups.values():
+        if group_temp == temp:
+            k = float(fit.K)
+            return k if is_ph else float(np.log10(k))
+    msg = f"no group carries temperature {temp!r}"
+    raise ValueError(msg)
 
 
 def _vanthoff_thermo(
@@ -470,13 +491,14 @@ def fit_spectra_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-m
     x_pool: XPool = "free",
     x_groups: Mapping[str, Sequence[int]] | None = None,
     well_keys: Mapping[str, Sequence[str]] | None = None,
+    free_k: bool = False,
     seed: int = 0,
     draws: int = 1000,
     chains: int = 4,
     cores: int | None = None,
     target_accept: float = 0.9,
 ) -> az.InferenceData:
-    """Sample a joint raw-spectrum van't Hoff model across temperatures.
+    """Sample a joint raw-spectrum model across temperatures.
 
     ``species_basis`` gives the species spectra a clamped cubic B-spline basis
     instead of one free value per wavelength. It is not a convenience: two
@@ -509,6 +531,17 @@ def fit_spectra_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-m
     silently permute the loading across wells - and, through it, bend the van't
     Hoff slope - for any note that did not. A missing or duplicated label raises
     instead of fitting a different model.
+
+    ``free_k`` replaces the van't Hoff line with one free constant per
+    temperature, each with a weak prior centred on that temperature's own
+    least-squares K, and derives ``A``, ``B``, ``dH`` and ``dS`` from the draws
+    afterwards (:func:`clophfit.fitting.thermo.vanthoff_thermo`). The two
+    temperatures then exchange only what they physically share - the wells and
+    their protein factor - while the per-temperature pH axis and pKa stay free.
+    At two temperatures this is a reparameterisation of the line, not a weaker
+    model; from three on, the line through the per-temperature estimates is a
+    fit with a residual that can be tested. An ``A``/``B`` pair is still
+    written, so every consumer of the trace reads the same variables.
     """
     is_ph = _vanthoff_groups(groups)
     if set(groups) - set(x_sigmas):
@@ -525,10 +558,39 @@ def fit_spectra_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-m
     a_start, b_start = _vanthoff_start(groups, temp_coordinate, is_ph=is_ph)
     a_bounds = (3.0, 13.0) if is_ph else (-4.0, 8.0)
     with pm.Model():
-        a = pm.Uniform("A", lower=a_bounds[0], upper=a_bounds[1], initval=a_start)
-        b = pm.Normal("B", mu=b_start, sigma=20.0, initval=b_start)
+        if free_k:
+            # One constant per temperature instead of a line. At two
+            # temperatures the two parameterisations are the same model; the
+            # difference is that here K is a parameter and the line is derived,
+            # which is what the two runs physically share (wells and loading)
+            # and not what they do not (pH axis, pKa).
+            k_log10 = {}
+            for temp in start_temps:
+                k_centre = _vanthoff_free_k_centre(groups, temp, is_ph=is_ph)
+                k_log10[temp] = pm.Truncated(
+                    f"log10K_{temp}",
+                    pm.Normal.dist(mu=k_centre, sigma=_FREE_K_SD),
+                    lower=a_bounds[0],
+                    upper=a_bounds[1],
+                )
+            centred = np.array([temp_coordinate[temp] for temp in start_temps])
+            w, w0 = vanthoff_weights(centred, mean_inv)
+            vector = pt.stack([k_log10[temp] for temp in start_temps])
+            # A is the constant at the mean inverse temperature, B the slope of
+            # the least-squares line through the per-temperature draws, so the
+            # dH/dS formulas below are shared with the van't Hoff branch.
+            a = pm.Deterministic(
+                "A",
+                pt.dot(vector, w) * mean_inv + pt.dot(vector, w0),  # type: ignore[no-untyped-call]
+            )
+            b = pm.Deterministic("B", pt.dot(vector, w))  # type: ignore[no-untyped-call]
+            kp_by_temp = dict(k_log10)
+        else:
+            a = pm.Uniform("A", lower=a_bounds[0], upper=a_bounds[1], initval=a_start)
+            b = pm.Normal("B", mu=b_start, sigma=20.0, initval=b_start)
+            kp_by_temp = {temp: a + b * temp_coordinate[temp] for temp in start_temps}
         for temp in start_temps:
-            k_parameter = a + b * temp_coordinate[temp]
+            k_parameter = kp_by_temp[temp]
             k = (
                 k_parameter if is_ph else pt.power(10.0, k_parameter)  # type: ignore[no-untyped-call]
             )
@@ -587,7 +649,7 @@ def fit_spectra_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-m
                 groups=None if x_groups is None else x_groups.get(key),
                 name=f"x_true_{key}",
             )
-            kp = a + b * temp_coordinate[temp]
+            kp = kp_by_temp[temp]
             kt = kp if is_ph else pt.power(10.0, kp)  # type: ignore[no-untyped-call]
             fraction = (
                 pm.math.sigmoid(np.log(10.0) * (kt - x_true))

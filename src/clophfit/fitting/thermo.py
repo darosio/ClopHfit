@@ -36,15 +36,23 @@ carries no scale factor.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
+from scipy.stats import chi2 as chi2_dist
 
 if TYPE_CHECKING:
     from clophfit.clophfit_types import ArrayF
 
 #: Molar gas constant, J mol-1 K-1.
 R_GAS = 8.314462618
+#: Fewest temperatures at which a van't Hoff line is a testable claim rather
+#: than the same two-parameter model written another way. At two temperatures
+#: the line and the pair of free constants are the same fit; from three on the
+#: line leaves residuals, and with four or more those residuals have degrees of
+#: freedom to be tested against.
+LINE_TEST_TEMPS = 3
 
 
 def vanthoff_weights(
@@ -146,4 +154,132 @@ def vanthoff_thermo(
     )
 
 
-__all__ = ["R_GAS", "vanthoff_thermo", "vanthoff_weights"]
+@dataclass(frozen=True)
+class Linearity:
+    """The van't Hoff line through measured per-temperature constants, and its test.
+
+    Attributes
+    ----------
+    dh_j_mol : float
+        Enthalpy from the weighted slope, in J/mol, with the axis's sign.
+    dh_sd_j_mol : float
+        Standard error of ``dh_j_mol`` from the weights alone. It says how well
+        the slope is pinned by the supplied intervals; it is not a test of the
+        line, which is what ``chi2_p`` is for.
+    intercept : float
+        The zero-coordinate intercept, in the constants' own units.
+    chi2 : float
+        Chi-square of the residuals about the line, ``sum w (k - line)^2``.
+    dof : int
+        ``n - 2``: a line through n points leaves n - 2 degrees of freedom.
+    p : float
+        Survival function of ``chi2`` at ``dof``. A small value means the
+        points are not on a line within their intervals, so the relation does
+        not hold and dH is not a single enthalpy.
+    """
+
+    dh_j_mol: float
+    dh_sd_j_mol: float
+    intercept: float
+    chi2: float
+    dof: int
+    p: float
+
+
+def vanthoff_linearity(
+    k_log10: ArrayF,
+    sd_log10: ArrayF,
+    temperature_c: ArrayF,
+    *,
+    is_ph: bool,
+    scale: float = 1.0,
+) -> Linearity:
+    """Fit and test a van't Hoff line through measured per-temperature constants.
+
+    The companion of :func:`vanthoff_thermo`: there the constants are posterior
+    draws and the line is derived draw by draw; here they are the reported
+    estimates with their own uncertainties, and the question is whether the
+    relation holds at all. With n temperatures the line leaves n - 2 degrees of
+    freedom, so at n >= 4 the residuals can be tested rather than assumed -
+    at n = 2 the test is vacuous and the function raises.
+
+    Parameters
+    ----------
+    k_log10 : ArrayF
+        ``(n_temp,)`` constants in log10 units: pKa on the pH axis,
+        ``log10(Kd/mM)`` on the chloride axis.
+    sd_log10 : ArrayF
+        ``(n_temp,)`` standard deviations of the same constants, in the same
+        units. They set the weights, so two temperatures reported to very
+        different precision do not count equally.
+    temperature_c : ArrayF
+        ``(n_temp,)`` temperatures in degrees Celsius, as the notes record them.
+    is_ph : bool
+        Which axis the constants belong to; it sets the sign of dH.
+    scale : float
+        ``1000`` if the caller wants dH per unit ``1000/T`` (no: the coordinate
+        here is always ``1/T``, so this scales the slope's unit only), ``1``
+        otherwise.
+
+    Returns
+    -------
+    Linearity
+        dH and its standard error, the intercept, ``chi2``, its degrees of
+        freedom and its p-value.
+
+    Raises
+    ------
+    ValueError
+        With fewer than three temperatures, or with shapes that disagree.
+    """
+    k = np.asarray(k_log10, dtype=np.float64)
+    sd = np.asarray(sd_log10, dtype=np.float64)
+    temp = np.asarray(temperature_c, dtype=np.float64)
+    if not (k.size == sd.size == temp.size):
+        msg = (
+            f"k, sd and temperature differ in length: {k.size}, {sd.size}, {temp.size}"
+        )
+        raise ValueError(msg)
+    if k.size < LINE_TEST_TEMPS:
+        msg = (
+            "a van't Hoff line needs at least three temperatures to leave a "
+            f"residual to test (got {k.size})"
+        )
+        raise ValueError(msg)
+    if np.any(sd <= 0.0) or not np.all(np.isfinite(sd)):
+        msg = "every constant needs a positive, finite standard deviation"
+        raise ValueError(msg)
+    inv = 1.0 / (temp + 273.15)
+    w = 1.0 / sd**2
+    sw = float(np.sum(w))
+    mean_u = float(np.sum(w * inv) / sw)
+    mean_k = float(np.sum(w * k) / sw)
+    sxx = float(np.sum(w * (inv - mean_u) ** 2))
+    if sxx <= 0.0:
+        msg = "the temperatures coincide; their inverse values cannot define a slope"
+        raise ValueError(msg)
+    slope = float(np.sum(w * (inv - mean_u) * (k - mean_k)) / sxx)
+    intercept = mean_k - slope * mean_u
+    resid = k - (intercept + slope * inv)
+    chi2 = float(np.sum(w * resid**2))
+    dof = int(k.size - 2)
+    sign = 1.0 if is_ph else -1.0
+    dh = sign * math.log(10.0) * R_GAS * float(scale) * slope
+    dh_sd = math.log(10.0) * R_GAS * float(scale) / math.sqrt(sxx)
+    return Linearity(
+        dh_j_mol=dh,
+        dh_sd_j_mol=dh_sd,
+        intercept=intercept,
+        chi2=chi2,
+        dof=dof,
+        p=float(chi2_dist.sf(chi2, dof)),
+    )
+
+
+__all__ = [
+    "LINE_TEST_TEMPS",
+    "R_GAS",
+    "vanthoff_linearity",
+    "vanthoff_thermo",
+    "vanthoff_weights",
+]

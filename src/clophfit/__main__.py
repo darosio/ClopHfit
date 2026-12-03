@@ -808,6 +808,7 @@ def _dry_run_validation(inputs: _DryRunInputs) -> None:
 @click.option("--quench-total-ul", type=float, default=202.0, show_default=True, help="For --method quench-bayes: final assay volume in uL, used only to derive --u-vol. The A08 plates dispensed 200 uL of salt mixture plus 2 uL of protein.")  # fmt: skip
 @click.option("--quench-stock", type=float, default=1000.0, show_default=True, help="For --method quench-bayes: NaCl stock concentration in mM, used only to derive --u-vol.")  # fmt: skip
 @click.option("--correct-loading/--no-correct-loading", "correct_loading", default=False, show_default=True, help="For --method vanthoff-global-bayes: divide each well's measured spectrum by its fitted protein factor before drawing the panels. Every well carries its own protein amount - on E08 the factors span 0.67-1.12, so two wells differ by 1.7x in every curve whatever their pH - and drawing them raw hides the isosbestic crossing both panels mark. Off by default because it changes the panels' units from the measured fluorescence to per-unit-protein.")  # fmt: skip
+@click.option("--free-k/--no-free-k", "free_pk", default=None, help="For --method vanthoff-global-bayes: fit one free pKa per temperature instead of tying the temperatures with a single van't Hoff line, and derive dH and dS from the pKa draws. The wells and their protein factor stay shared across temperatures, and each temperature keeps its own pH axis. Unset decides per sample: on for three or more temperatures, where the line is a testable claim and the free fit is what tests it, off for a pair, where the line is the same two-parameter model written the other way. A single temperature defines no slope and is refused.")  # fmt: skip
 @click.option("--free-kd/--no-free-kd", "free_k", default=True, show_default=True, help="For --method vanthoff-quench-bayes: fit one Kd per temperature instead of tying the temperatures with a single van't Hoff line, and derive dH and dS from the Kd draws. The temperatures still share what the plate actually shares - one protein factor per well and one dispensed chloride ladder - because the same wells are read at each temperature. On by default: at a pair of temperatures the line is the same two-parameter model, so the Kd is identical and the line only adds an assumption about the spacing. --no-free-kd restores it for comparison.")  # fmt: skip
 @click.option("--quench-spectra", is_flag=True, help="For --method quench-bayes: fit the full-resolution variant (one background and amplitude per wavelength, profiled out) instead of one amplitude per channel. It costs a few seconds rather than one and is diagnostic only: the scans' peaks do not shift with chloride, so it does not change Kd, and it reads the same two channels.")  # fmt: skip
 @click.option("--robust/--no-robust", "robust", default=True, show_default=True, help="For --method bayes: Student-t (nu = 3) likelihood, which down-weights outliers; --no-robust gives a plain Normal, i.e. maximum likelihood with the latent axis still on.")  # fmt: skip
@@ -970,6 +971,7 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
     global_average_repeats: bool,
     vanthoff_no_well_scale: bool,
     free_k: bool,
+    free_pk: bool | None,
     global_qc: float | None,
     inspect: bool,
     residual_plots: bool,
@@ -1060,6 +1062,12 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
             "--no-free-kd selects the van't Hoff line of --method "
             "vanthoff-quench-bayes; the other methods have no joint model whose "
             "K could be tied"
+        )
+    if free_pk is not None and method != "vanthoff-global-bayes":
+        ctx.fail(
+            f"--free-k frees one pKa per temperature in --method "
+            f"vanthoff-global-bayes (got --method {method}); the chloride joint "
+            "model has --free-kd instead"
         )
     if global_average_repeats and (
         method != "vanthoff-global"
@@ -1335,6 +1343,7 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
                     x_pool=x_pool,
                     x_groups=x_groups,
                     correct_loading=correct_loading,
+                    free_k=free_pk,
                     provenance=run_provenance,
                 ).messages
             )

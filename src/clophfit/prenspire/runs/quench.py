@@ -1001,6 +1001,8 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments]
                 "dH_kJ_lo": float(np.quantile(dh, 0.03)) / 1000.0,
                 "dH_kJ_hi": float(np.quantile(dh, 0.97)) / 1000.0,
                 "dS_J_molK": float(np.median(ds)),
+                "dS_hdi03": float(np.quantile(ds, 0.03)),
+                "dS_hdi97": float(np.quantile(ds, 0.97)),
                 "n_conc": data.n_conc,
                 "n_rep": data.n_rep,
                 "n_channel": data.n_channel,

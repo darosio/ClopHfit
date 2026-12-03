@@ -1252,7 +1252,13 @@ def fit_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
         # multiplying by 1000 again would inflate dH a thousandfold. Same
         # convention as prenspire.thermo.fit_vanthoff_model_bayes.
         pm.Deterministic("dH_J_mol", -np.log(10.0) * 8.314462618 * b)
-        pm.Deterministic("dS_J_molK", -np.log(10.0) * 8.314462618 * (a - b * m_inv))
+        # dS takes the *opposite* sign to dH on this axis: with
+        # pKd = c0 + B (1/T - m) the pair is (dH, dS) = (-ln10 R B, +ln10 R c0),
+        # and the two must satisfy dH - T dS = -R T ln(Kd / 1 mM). Using the pH
+        # branch here (a minus sign) flipped dS alone: on A11 Cl it printed
+        # -16.2 J/mol/K where the pair requires +16.2, and entropy has to rise
+        # when the complex dissociates.
+        pm.Deterministic("dS_J_molK", np.log(10.0) * 8.314462618 * (a - b * m_inv))
         background = pm.HalfNormal("background", sigma=0.05, shape=n_channel)
         amplitude = pm.HalfNormal("amplitude", sigma=1.0, shape=(n_temp, n_channel))
         sigma_obs = pm.HalfNormal("sigma_obs", sigma=0.1, shape=n_channel)
