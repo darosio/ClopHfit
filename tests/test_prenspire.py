@@ -432,3 +432,56 @@ def test_gain_heterogeneity_tilts_the_crossing_so_x_min_drops_the_acid_end() -> 
     assert naive is not None
     assert guarded is not None
     assert abs(guarded - 500.0) < abs(naive - 500.0)
+
+
+def test_note_with_decimal_temperatures_loads(tmp_path: Path) -> None:
+    """A hand-edited note carrying decimal temperatures must read as numbers.
+
+    The van't Hoff plates are transcribed by hand, so a temperature arrives as
+    ``19.5``. The comma is the CSV field separator, so the decimal mark is a dot.
+    Left as strings, the temperature never matches a panel title and the fit
+    silently drops the temperature instead of failing.
+    """
+    p = tmp_path / "E2-vanthoff_note.csv"
+    p.write_text(
+        "Well,pH,Cl,Name,Temp,Labels\n"
+        "A01,5.47,0,E2GFP,15.0,C D A\n"
+        "A02,5.82,0,E2GFP,15.0,C D A\n"
+        "A01,5.42,0,E2GFP,19.5,C D A\n"
+        "A02,5.79,0,E2GFP,19.5,C D A\n",
+        encoding="utf-8",
+    )
+    note = Note(p).note
+    assert list(note["Temp"]) == pytest.approx([15.0, 15.0, 19.5, 19.5])
+    assert list(note["pH"]) == pytest.approx([5.47, 5.82, 5.42, 5.79])
+    assert note["Temp"].dtype == float
+
+
+def test_note_rejects_a_comma_decimal_mark(tmp_path: Path) -> None:
+    """A quoted locale-formatted number is an error, not something to guess at.
+
+    Reading ``39,3`` as 39.3 would accept a file whose rows no longer line up
+    with its header, so the message asks for the dot instead.
+    """
+    p = tmp_path / "locale_note.csv"
+    p.write_text(
+        'Well,pH,Cl,Name,Temp,Labels\nA01,"5,47",0,E2,"39,3",x\n', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="decimal mark as a dot"):
+        Note(p)
+
+
+def test_note_tolerates_units_and_rejects_nonsense(tmp_path: Path) -> None:
+    """A unit suffix is stripped; a cell with no number is an error, not a nan."""
+    good = tmp_path / "with-units_note.csv"
+    good.write_text(
+        "Well,pH,Cl,Name,Temp,Labels\nA01,5.5,0,E2,15 \u00b0C,x\n", encoding="utf-8"
+    )
+    assert list(Note(good).note["Temp"]) == pytest.approx([15.0])
+
+    bad = tmp_path / "nonsense_note.csv"
+    bad.write_text(
+        "Well,pH,Cl,Name,Temp,Labels\nA01,5.5,0,E2,room,x\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Temp"):
+        Note(bad)

@@ -450,6 +450,55 @@ _COLUMN_ALIASES = {
     "labels": "Labels",
 }
 _TEMP_IN_NAME = re.compile(r"[_-](\d{2})[_-]?note", re.IGNORECASE)
+#: A number inside a note cell, optionally with a sign and a decimal mark.
+_NUMBER_IN_TEXT = re.compile(r"[-+]?\d+(?:\.\d+)?")
+#: The columns a note must carry as numbers rather than strings.
+_NUMERIC_COLUMNS = ("Temp", "pH", "Cl")
+
+
+def _as_number(value: object) -> float:
+    """Parse one note cell to a float, tolerating the dialects a hand edit makes.
+
+    A note is a CSV: the comma separates fields, so the decimal mark is always a
+    dot and ``39.3`` is the only spelling of that number. A cell that still holds
+    a comma therefore came from a quoted locale-formatted export, and is rejected
+    with that instruction rather than guessed at - reading ``39,3`` as 39.3 here
+    would silently accept a file whose rows no longer line up with its header.
+
+    A value may carry its unit (``15 \u00b0C``), and a blank means "not recorded".
+
+    Parameters
+    ----------
+    value : object
+        One cell, as read by :func:`pandas.read_csv`.
+
+    Returns
+    -------
+    float
+        The number, or ``nan`` for a blank cell.
+
+    Raises
+    ------
+    ValueError
+        When the cell holds no number, or holds a comma decimal mark. A silent
+        ``nan`` would drop a temperature from a van't Hoff fit without saying so.
+    """
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return float(value)
+    text = str(value).strip().replace("\u2212", "-").replace("\u00a0", "")
+    if not text or text.lower() in {"nan", "na", "none", "-"}:
+        return np.nan
+    if "," in text:
+        msg = (
+            f"note cell {value!r} uses a comma as the decimal mark; the comma "
+            "separates CSV fields, so write the decimal mark as a dot"
+        )
+        raise ValueError(msg)
+    found = _NUMBER_IN_TEXT.search(text)
+    if found is None:
+        msg = f"note cell {value!r} holds no number"
+        raise ValueError(msg)
+    return float(found.group(0))
 
 
 def _normalize_columns(note: pd.DataFrame, fpath: Path) -> pd.DataFrame:
@@ -470,7 +519,13 @@ def _normalize_columns(note: pd.DataFrame, fpath: Path) -> pd.DataFrame:
     Returns
     -------
     pd.DataFrame
-        The note with normalised columns.
+        The note with normalised columns and ``Temp``/``pH``/``Cl`` as floats.
+
+    Raises
+    ------
+    ValueError
+        When a cell of ``Temp``, ``pH`` or ``Cl`` holds no number, or holds a
+        comma decimal mark; the message names the file and the column.
     """
     note.columns = pd.Index([str(c).strip() for c in note.columns])
     note = note.rename(
@@ -484,6 +539,14 @@ def _normalize_columns(note: pd.DataFrame, fpath: Path) -> pd.DataFrame:
     for col in ("pH", "Cl"):
         if col not in note.columns:
             note[col] = 0.0
+    for col in _NUMERIC_COLUMNS:
+        if col not in note.columns:
+            continue
+        try:
+            note[col] = note[col].map(_as_number).astype(float)
+        except ValueError as exc:
+            msg = f"{fpath.name}: column {col!r}: {exc}"
+            raise ValueError(msg) from exc
     return note
 
 
