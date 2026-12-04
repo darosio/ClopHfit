@@ -12,6 +12,7 @@ no slope.
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import numpy as np
 import pytest
@@ -275,7 +276,7 @@ def test_free_kd_quench_refuses_one_temperature() -> None:
         fit_vanthoff_quench_bayes(data, free_k=True, draws=10, chains=1, cores=1)
 
 
-def _ph_groups(k1: float = 7.0, k2: float = 7.4) -> dict:
+def _ph_groups(k1: float = 7.0, k2: float = 7.4) -> dict[str, Any]:
     """Two temperatures of one synthetic pH plate, with per-temperature LS fits."""
     from clophfit.fitting.spectral import (  # ruff: ignore[import-outside-top-level]
         fit_spectra_global,

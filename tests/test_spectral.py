@@ -1059,10 +1059,11 @@ def test_temperature_ridge_draws_only_the_upper_half() -> None:
     assert len(fills) == len(lanes)
     for collection, lane in zip(fills, lanes, strict=True):
         for path in collection.get_paths():
-            assert path.vertices[:, 1].min() >= lane - 1e-9, (
+            verts = np.asarray(path.vertices)
+            assert verts[:, 1].min() >= lane - 1e-9, (
                 "the ridge was drawn below its baseline"
             )
-            assert path.vertices[:, 1].max() > lane, "the ridge has no height"
+            assert verts[:, 1].max() > lane, "the ridge has no height"
     plt.close(fig)
 
 
@@ -1108,7 +1109,7 @@ def test_well_loading_labels_stay_with_their_own_points() -> None:
     labels = [text.get_text() for text in ax.get_xticklabels()]
     assert labels == wells, "labels were reordered away from their points"
     # the scatter carries the same order as the labels
-    offsets = ax.collections[-1].get_offsets()
+    offsets = np.asarray(ax.collections[-1].get_offsets())
     assert np.allclose(offsets[:, 1], median)
     ticks = ax.get_xticks()
     assert np.allclose(ticks, np.arange(len(wells)))

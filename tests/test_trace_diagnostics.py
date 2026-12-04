@@ -50,5 +50,5 @@ def test_x_sigma_words_that_ask_for_a_fixed_axis() -> None:
     """`none`/`fixed`/`off` mean "leave the axis at the recorded values"."""
     for value in ("none", " fixed ", "OFF"):
         assert x_sigma_requests_fixed(value)
-    for value in (None, "auto", "0.1"):
-        assert not x_sigma_requests_fixed(value)
+    for word in (None, "auto", "0.1"):
+        assert not x_sigma_requests_fixed(word)

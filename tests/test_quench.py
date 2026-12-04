@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -88,7 +89,7 @@ def test_quench_recovers_kd_and_protein_spread() -> None:
     factor, so the ladder identifies Kd while the zero-chloride triplicates
     identify how much well-to-well scatter is protein loading.
     """
-    import arviz as az  # ruff: ignore[import-outside-top-level]
+    import arviz as az  # type: ignore[import-untyped]  # ruff: ignore[import-outside-top-level]
 
     d = _ladder(kd=60.0, protein_sd=0.06)
     trace = fit_quench_bayes(d, kd_center=100.0, seed=1, draws=1000, chains=4, cores=1)
@@ -133,7 +134,9 @@ def test_quench_ladder_builds_the_grid_from_an_enspire_note() -> None:
         pytest.skip("the A08 Cl verification plate is not available")
     ef = EnspireFile(data / "A08 Cl.csv")
     note = pd.read_csv(data / "A08 Cl_note.csv")
-    d, wells, spectra = quench_ladder(ef, note[note.Name == "NTT-A08"], temp=20.0)
+    d, wells, spectra = quench_ladder(
+        ef, cast("pd.DataFrame", note.loc[note.Name == "NTT-A08"]), temp=20.0
+    )
     # two channels by design: the 278 nm-excited scan is left out because its
     # 337 nm tryptophan band does not quench (0.459 -> 0.417) while EGFP at
     # 511 nm does (0.721 -> 0.019), and one amplitude from that scan blends the
@@ -454,8 +457,8 @@ def test_mask_observed_puts_the_batch_axes_first() -> None:
     )
 
     present = np.array([[1.0, 1.0, 1.0], [1.0, 1.0, 0.0]])
-    assert _mask_observed(present, 3).shape == (2, 3, 1)
-    assert _mask_observed(present, 4).shape == (1, 2, 3, 1)
+    assert np.asarray(_mask_observed(present, 3)).shape == (2, 3, 1)
+    assert np.asarray(_mask_observed(present, 4)).shape == (1, 2, 3, 1)
     assert _mask_observed(None, 4) is None
     with pytest.raises(ValueError, match=r"present must be \(n_conc, n_rep\)"):
         _mask_observed(np.ones((2, 3, 1)), 4)
@@ -715,7 +718,9 @@ def test_vanthoff_global_bayes_shares_the_protein_factor_across_temperatures() -
     assert np.allclose(amps[per_temp[0]], amps["amplitude"])
 
 
-def _vh_groups(*, reverse_second: bool = False) -> tuple[dict, dict]:
+def _vh_groups(
+    *, reverse_second: bool = False
+) -> tuple[dict[str, Any], dict[str, list[str]]]:
     """Two temperatures of one synthetic plate; wells optionally listed reversed."""
     from clophfit.fitting.spectral import (  # ruff: ignore[import-outside-top-level]
         fit_spectra_global,

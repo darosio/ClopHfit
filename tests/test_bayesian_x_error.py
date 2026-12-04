@@ -103,7 +103,7 @@ def test_partial_axis_uses_its_own_well_scale_not_x_sigma() -> None:
     `tau` and leave `omega` near its own prior.
     """
     import numpy as np  # ruff: ignore[import-outside-top-level]
-    import pymc as pm  # ruff: ignore[import-outside-top-level]
+    import pymc as pm  # type: ignore[import-untyped]  # ruff: ignore[import-outside-top-level]
 
     from clophfit.fitting.bayes import axis as ax  # ruff: ignore[import-outside-top-level]
 

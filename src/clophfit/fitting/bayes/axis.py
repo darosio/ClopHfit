@@ -307,7 +307,7 @@ def create_x_true_pooled(  # ruff: ignore[too-many-arguments] - the axis model i
     *,
     pool: XPool = "free",
     x_sigma: float | None = None,
-    groups: Sequence[int] | None = None,
+    groups: ArrayF | Sequence[int] | None = None,
     name: str = "x_true",
     x_sigma_wells: ArrayF | None = None,
     well_deviation_sigma: float | None = None,
@@ -357,7 +357,7 @@ def create_x_true_pooled(  # ruff: ignore[too-many-arguments] - the axis model i
         Measurement-error scale of the recorded axis, in its own units. It is the
         centre of the half-normal priors on ``tau`` and ``omega``; ``None`` fixes
         the axis.
-    groups : Sequence[int] | None
+    groups : ArrayF | Sequence[int] | None
         Group index per well (see :func:`well_groups`); required for ``shared``
         and ``partial``.
     name : str
