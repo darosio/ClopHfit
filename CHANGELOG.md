@@ -21,6 +21,48 @@
 - *(diagnostics)* Summarise the reported variables, not every lookalike
 - *(prenspire)* Read a note's numbers, not its strings
 - *(bands)* Match a measured temperature to its setpoint block
+- Type errors
+
+### 🚜 Refactor
+
+- *(enspire)* Move the band run behind prenspire.run (#1469)
+- *(enspire)* Move every EnSpire run behind prenspire.run (#1470)
+- *(spectral)* Draw the global panels outside the fit (#1472)
+- *(bayes)* Split fitting/bayes.py by concern, and record the global-Bayes decision (#1471)
+- *(figures)* Shared quench panels and one joint residual figure
+
+### ⚡ Performance
+
+- *(spectral)* Low-rank mass matrix for the joint pH model
+
+### 🧪 Testing
+
+- *(enspire)* Add golden characterisation for ppr enspire (#1468)
+- *(enspire)* Cover joins and refresh golden outputs
+
+### 🦾 Build
+
+- *(deps)* Bump h5netcdf from 1.8.2 to 1.8.3
+- *(deps)* Bump pandas from 3.1.1 to 3.1.2
+
+## [0.17.0] - 2026-12-04
+
+### 🚀 Features
+
+- *(spectral)* Whole-spectrum model with a pooled latent axis and species basis
+- *(quench)* Static-quenching chloride model and joint van't Hoff runners
+- Isosbestic reporting, residual tests, van't Hoff CLI and golden refresh
+- *(quench)* One dispensed chloride axis and one free Kd per temperature
+- *(spectral)* One free pKa per temperature, and a chi-square test of the line
+- *(enspire)* Multi-temperature Bayesian routing, per-K screening, artifact naming
+- *(figures)* Posterior ridges, thermodynamic panes, one joint residual document
+- *(enspire)* Read the equilibrated temperature from the export
+
+### 🐛 Bug Fixes
+
+- *(diagnostics)* Summarise the reported variables, not every lookalike
+- *(prenspire)* Read a note's numbers, not its strings
+- *(bands)* Match a measured temperature to its setpoint block
 
 ### 🚜 Refactor
 
