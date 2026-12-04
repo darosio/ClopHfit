@@ -175,3 +175,40 @@ def test_partial_anchored_pulls_each_well_toward_its_own_listed_value() -> None:
     group_truth = float(np.median(well.mean(axis=1)))
     # the well that reads high is placed above the group truth, the low one below
     assert np.median(well[:, 1]) > group_truth > np.median(well[:, 0])
+
+
+def test_vanthoff_coordinate_uses_the_equilibrated_temperature() -> None:
+    """The label stays the setpoint; the axis uses what the chamber reached.
+
+    A note names its blocks by the temperature the protocol asked for, and every
+    table keys on that. On the E2GFP plate the chamber settled at 29.50, 34.37 and
+    39.30 for setpoints of 30, 35 and 40 - 0.5 to 0.7 C below, which is the same
+    order as every other systematic in that analysis. Keeping the note's nominal
+    values and reading the equilibrated ones from the export lets the archived
+    notes reanalyse unchanged.
+    """
+    import numpy as np  # ruff: ignore[import-outside-top-level]
+
+    from clophfit.fitting.spectral import (  # ruff: ignore[import-outside-top-level]
+        _vanthoff_coordinates,  # ruff: ignore[import-private-name]
+    )
+
+    groups = {
+        "x 30.0": ("30.0", None, None, True, None),
+        "x 40.0": ("40.0", None, None, True, None),
+    }
+    label_only, _ = _vanthoff_coordinates(groups)  # type: ignore[arg-type]
+    measured, _ = _vanthoff_coordinates(
+        groups,  # type: ignore[arg-type]
+        {"30.0": 29.5, "40.0": 39.3},
+    )
+    # the coordinate is centred, so compare the spread between the two
+    # temperatures rather than either value on its own
+    setpoints = 1000.0 / 303.15 - 1000.0 / 313.15
+    settled = 1000.0 / 302.65 - 1000.0 / 312.45
+    assert np.isclose(label_only["30.0"] - label_only["40.0"], setpoints, atol=1e-9)
+    assert np.isclose(measured["30.0"] - measured["40.0"], settled, atol=1e-9)
+    # 1000/T is convex, so lowering both temperatures does not simply widen the
+    # span - which is why the comparison has to be the exact arithmetic above and
+    # not an argument about signs
+    assert not np.isclose(settled, setpoints, atol=1e-6)

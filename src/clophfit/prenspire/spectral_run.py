@@ -34,6 +34,7 @@ from clophfit.fitting.spectral import (
     fit_spectra_global,
 )
 from clophfit.prenspire.bands import PH_ACID_END, band_values, blank_rows, classify
+from clophfit.prenspire.prenspire import equilibrated_temperatures
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -961,6 +962,14 @@ class FitPanel:
     title: str
     iso_nm: float | None
     peaks: Mapping[str, float] | None
+    t_measured: float | None = None
+    """Temperature the chamber actually settled at, in C.
+
+    The ``title`` and the dict key carry the *setpoint* the protocol asked for,
+    which is what the note names; this is what the export says it reached, and it
+    is what the van't Hoff coordinate needs. ``None`` when the export carries no
+    reading, in which case the setpoint is the only number available.
+    """
     wells: tuple[str, ...] = ()
     """Well label per column of every spectrum, in column order.
 
@@ -1074,6 +1083,7 @@ def fit_titrations_spectral(  # ruff: ignore[too-many-arguments, too-many-statem
     fits: dict[str, SpectralFit] = {}
     panels: dict[str, FitPanel] = {}
     inspect_lines: list[str] = []
+    equilibrated = equilibrated_temperatures(ef.metadata.get("warnings", []))
     samples = note[note["Name"] != "buffer"]
     buffers = note[note["Name"] == "buffer"]
     lam_map = (
@@ -1246,6 +1256,7 @@ def fit_titrations_spectral(  # ruff: ignore[too-many-arguments, too-many-statem
         base["qc_passes"] = qc_passes
         panels[f"{name} {temp}"] = FitPanel(
             file_key=f"{name}_{str(temp).replace('.', 'p')}",
+            t_measured=equilibrated.get(float(str(temp)), float(str(temp))),
             spectra=spectra,
             x=x,
             fit=fit,

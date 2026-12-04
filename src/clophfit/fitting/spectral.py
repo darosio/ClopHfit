@@ -192,9 +192,20 @@ def _vanthoff_groups(
 
 def _vanthoff_coordinates(
     groups: Mapping[str, _VanthoffGroup],
+    temperatures: Mapping[str, float] | None = None,
 ) -> tuple[dict[str, float], float]:
-    """Per-temperature 1000/T coordinate and its centre (the mean temperature)."""
-    values = {temp: 1000.0 / (float(temp) + 273.15) for temp, *_ in groups.values()}
+    """Per-temperature 1000/T coordinate and its centre (the mean temperature).
+
+    ``temperatures`` maps a group's setpoint label to the temperature the chamber
+    actually settled at, which is what the van't Hoff axis needs; the label itself
+    stays the setpoint, because that is what the note names and what every table
+    keys on. Without it the label is used, which is right only when the chamber
+    reached its setpoint.
+    """
+    values = {
+        temp: 1000.0 / ((temperatures or {}).get(temp, float(temp)) + 273.15)
+        for temp, *_ in groups.values()
+    }
     center = float(np.mean(list(values.values())))
     return {temp: value - center for temp, value in values.items()}, center
 
@@ -252,6 +263,7 @@ def fit_spectra_vanthoff_global(
     groups: Mapping[str, _VanthoffGroup],
     *,
     well_scale: bool = True,
+    temperatures: Mapping[str, float] | None = None,
 ) -> GlobalVanthoffFit:
     """Jointly fit whole-spectrum titrations with one van't Hoff relation.
 
@@ -263,7 +275,7 @@ def fit_spectra_vanthoff_global(
     decline and make K unidentifiable unless the spectra also change shape.
     """
     is_ph = _vanthoff_groups(groups)
-    coordinate, center = _vanthoff_coordinates(groups)
+    coordinate, center = _vanthoff_coordinates(groups, temperatures)
     rows = list(groups.items())
     y_by_key: dict[str, dict[str, ArrayF]] = {}
     for key, (_temp, x, spectra, _is_ph, _fit) in rows:
@@ -527,6 +539,7 @@ def fit_spectra_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-m
     x_pool: XPool = "free",
     x_groups: Mapping[str, Sequence[int]] | None = None,
     well_keys: Mapping[str, Sequence[str]] | None = None,
+    temperatures: Mapping[str, float] | None = None,
     free_k: bool = False,
     sampler_kwargs: Mapping[str, Any] | None = None,
     seed: int = 0,
@@ -584,7 +597,7 @@ def fit_spectra_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-m
     if set(groups) - set(x_sigmas):
         msg = "an x-axis uncertainty is required for every temperature group"
         raise ValueError(msg)
-    temp_coordinate, mean_inv = _vanthoff_coordinates(groups)
+    temp_coordinate, mean_inv = _vanthoff_coordinates(groups, temperatures)
     prepared: dict[
         str, tuple[ArrayF, dict[str, tuple[ArrayF, ArrayF]], SpectralFit]
     ] = {}

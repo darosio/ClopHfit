@@ -22,7 +22,7 @@ from clophfit.utils import lookup_listoflines
 # MAYBE: kd1.csv kd2.csv kd3.csv kd1-nota kd2-nota kd3-nota --> Titration
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
     from types import BuiltinFunctionType
 
 
@@ -437,6 +437,51 @@ class EnspireFile:
         a = set(measurements.keys())
         verboseprint("check header and measurements.keys()", a == b, a, b)
         return a == b
+
+
+#: A temperature-control warning. EnSpire writes the temperature it actually
+#: settled at next to the setpoint it was told to hold, and writes it only when
+#: the two differ by more than its tolerance - so a target with no warning did
+#: reach its setpoint. The degree sign is often mangled by the export's codepage,
+#: so the patterns never depend on it.
+_STABILISED = re.compile(r"Temperature stabilized to\s+([-+]?\d+(?:\.\d+)?)")
+_TARGET = re.compile(r"Target temperature\s+([-+]?\d+(?:\.\d+)?)")
+
+
+def equilibrated_temperatures(
+    warnings: Iterable[str],
+) -> dict[float, float]:
+    """Map each programmed setpoint to the temperature the chamber settled at.
+
+    A note names its blocks by the temperature the *protocol asked for*; the
+    export records what the chamber actually reached in a warning, and only when
+    the two differ. On the E2GFP van't Hoff plate that is 29.50, 34.37 and 39.30
+    for setpoints of 30, 35 and 40 C - a 0.5-0.7 C gap that the note kept as the
+    nominal value, and that belongs in the van't Hoff coordinate rather than in
+    the labels.
+
+    Parameters
+    ----------
+    warnings : Iterable[str]
+        The export's ``WARNING:`` lines, as :class:`EnspireFile` collects them.
+
+    Returns
+    -------
+    dict[float, float]
+        Setpoint to equilibrated temperature. A setpoint without a warning maps
+        to itself, which is what the tolerance on the message means.
+    """
+    out: dict[float, float] = {}
+    for line in warnings:
+        settled = _STABILISED.search(str(line))
+        target = _TARGET.search(str(line))
+        if settled is None or target is None:
+            continue
+        try:
+            out[float(target.group(1))] = float(settled.group(1))
+        except ValueError:  # pragma: no cover - the regex only admits numbers
+            continue
+    return out
 
 
 _COLUMN_ALIASES = {

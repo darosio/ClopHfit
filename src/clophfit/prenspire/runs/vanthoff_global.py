@@ -107,6 +107,22 @@ def _prepare(  # ruff: ignore[too-many-arguments]
     )
 
 
+def _panel_temperatures(entries: Sequence[tuple[str, Any]]) -> dict[str, float]:
+    """Setpoint label to the temperature the chamber actually settled at.
+
+    The label is what the note names and what every table keys on, so it stays;
+    this is the number the van't Hoff coordinate needs, and on plates whose
+    chamber fell short of its setpoint (29.50 for 30, 34.37 for 35, 39.30 for 40
+    on the E2GFP plate) the two are not the same.
+    """
+    out: dict[str, float] = {}
+    for _key, panel in entries:
+        temp = panel.title.rsplit(" at ", 1)[-1]
+        measured = getattr(panel, "t_measured", None)
+        out[temp] = float(measured) if measured is not None else float(temp)
+    return out
+
+
 def _enough_temperatures(
     entries: list[tuple[str, FitPanel]],
     message: str,
@@ -437,6 +453,7 @@ def run_vanthoff_global(  # ruff: ignore[too-many-arguments]
             messages,
         ):
             continue
+        temperatures = _panel_temperatures(entries)
         inputs, _x_sigmas = _sample_inputs(
             note,
             sample,
@@ -445,7 +462,11 @@ def run_vanthoff_global(  # ruff: ignore[too-many-arguments]
             x_sigma=None,
             messages=messages,
         )
-        result = fit_spectra_vanthoff_global(inputs, well_scale=well_scale)
+        result = fit_spectra_vanthoff_global(
+            inputs,
+            well_scale=well_scale,
+            temperatures=temperatures,
+        )
         k_draws: dict[str, np.ndarray] = {}
         dh_draws = np.asarray([], dtype=np.float64)
         if n_boot > 0 or average_repeats:
@@ -628,6 +649,7 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
             messages,
         ):
             continue
+        temperatures = _panel_temperatures(entries)
         inputs, x_sigmas = _sample_inputs(
             note,
             sample,
@@ -637,7 +659,7 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
             messages=messages,
         )
         _warn_on_several_scans(sample, len(inputs[entries[0][0]][2]), messages)
-        joint = fit_spectra_vanthoff_global(inputs)
+        joint = fit_spectra_vanthoff_global(inputs, temperatures=temperatures)
         pool_groups = {
             key: well_groups(list(panel.wells or ())) if x_groups == "column" else None
             for key, panel in entries
@@ -651,6 +673,7 @@ def run_vanthoff_global_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
             well_keys={key: list(panel.wells or ()) for key, panel in entries},
             species_min=species_min,
             x_pool=cast("Any", x_pool),
+            temperatures=temperatures,
             x_groups=cast("Any", pool_groups),
             free_k=free_k_used,
             seed=seed,
