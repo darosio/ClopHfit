@@ -76,6 +76,25 @@ likelihood, not from the model.
 - Test 3: simulated series with known `Kd1`, `pKa` and a pH offset must recover
   the mean; the offset is the quantity most likely to be confounded.
 
+## Temperature
+
+A series measured at one temperature needs nothing extra. A series that spans two
+temperatures does: the linkage model routes temperature into `Kd` only through
+`pKa(T)`, so the model must carry the van 't Hoff relation on `pKa` as well, or the
+temperature effect is absorbed into `Kd1` and `pKa` and both are biased.
+
+This is not hypothetical. For A09 the pKa falls from 8.25 at 20 C to 7.83 at 37 C
+(dH = +45.5 kJ/mol), which the linkage predicts must make `Kd` rise with
+temperature above the pKa - Kd(37)/Kd(20) = 1.00 at pH 5.2 but 1.72 at pH 8.15 -
+while leaving it flat at pH 5-6. Any series that mixes temperatures will show that
+pattern, and without `pKa(T)` in the model it will be misfiled as a chloride
+enthalpy.
+
+So the series mode should take temperature as a covariate exactly as it takes pH,
+and the natural implementation reuses `vanthoff-*`: those already parameterise
+`K(T)`; this ADR parameterises `K(pH)`; a two-temperature series needs both on the
+same node.
+
 ## Risks
 
 - **`pKa` versus a pH calibration offset.** Only `pH_true - pKa` is informed by
