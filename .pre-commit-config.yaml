@@ -35,7 +35,7 @@ repos:
         exclude: \.ipynb$
 
   - repo: https://github.com/kynan/nbstripout
-    rev: 0.9.1
+    rev: 0.9.2
     hooks:
       - id: nbstripout
         files: \.ipynb$
@@ -68,7 +68,7 @@ repos:
         # - id: taplo-lint
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.4
+    rev: v0.17.6
     hooks:
       - id: ruff
         types_or: [python, pyi, jupyter]
@@ -92,7 +92,7 @@ repos:
         exclude: "^benchmarks/"
 
   - repo: https://github.com/crate-ci/typos
-    rev: v1.52.0
+    rev: v1.53.0
     hooks:
       - id: typos
         # args: [] # Turn off automatic fixing
@@ -114,7 +114,7 @@ repos:
         args: ["-w", "-i", "2", "-ci", "-sr"] # 2 spaces, indent case, simplify redirects
 
   - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 0.13.7
+    rev: 0.13.13
     hooks:
       - id: uv-lock
         stages: [pre-commit]

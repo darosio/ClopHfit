@@ -18,7 +18,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -73,7 +73,7 @@ jobs:
             GH_TOKEN="$DEFAULT_TOKEN"
           fi
           export GH_TOKEN
-          if gh pr view "$BRANCH" --json state -q .state 2>/dev/null | grep -q "OPEN"; then
+          if grep -q "OPEN" < <(gh pr view "$BRANCH" --json state -q .state 2>/dev/null); then
             echo "PR already exists, updated branch."
           else
             gh pr create \

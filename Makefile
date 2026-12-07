@@ -18,7 +18,10 @@ DOCS_SRC   := docs
 DOCS_OUT   := docs/_build
 ARGS       ?=
 
-.PHONY: docs docs-clean docs-serve lint test cov type xdoc all ch bump clean
+.PHONY: docs docs-clean docs-serve lint test cov type xdoc all ch bump release-check clean
+
+# The release targets print their own progress; keep make's echo out of the way.
+.SILENT: ch bump release-check
 
 
 # Documentation
@@ -68,21 +71,86 @@ ch:  ## Updates CHANGELOG.md with condensed release notes.
 	rm -f RELEASE.md; \
 	echo "CHANGELOG.md updated."
 
+release-check:  ## Verifies every version file agrees on VERSION (e.g. VERSION=v1.2.3).
+	@set -eu; \
+	: "$${VERSION:?usage: make release-check VERSION=v1.2.3}"; \
+	EXPECT=$${VERSION#v}; \
+	FAIL=0; \
+	PYPROJECT=$$($(UV) version --short); \
+	if [ "$$PYPROJECT" != "$$EXPECT" ]; then \
+		echo "pyproject.toml says $$PYPROJECT, expected $$EXPECT" >&2; FAIL=1; \
+	fi; \
+	TOP=$$(grep -m1 -oE '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' CHANGELOG.md | tr -cd '0-9.' || true); \
+	if [ "$$TOP" != "$$EXPECT" ]; then \
+		echo "CHANGELOG.md's newest section is $${TOP:-missing}, expected $$EXPECT" >&2; FAIL=1; \
+	fi; \
+	if [ -f CITATION.cff ]; then \
+		CITATION=$$(sed -nE 's/^version: *"?v?([^"]*)"?.*/\1/p' CITATION.cff | sed -n '1p'); \
+		if [ "$$CITATION" != "$$EXPECT" ]; then \
+			echo "CITATION.cff says $${CITATION:-missing}, expected $$EXPECT" >&2; FAIL=1; \
+		fi; \
+	fi; \
+	if [ "$$FAIL" -ne 0 ]; then \
+		echo "The version files disagree; nothing was tagged." >&2; exit 1; \
+	fi; \
+	echo "pyproject.toml, CHANGELOG.md and CITATION.cff all say $$EXPECT"
+
 bump:  ## Bumps version, updates changelog, commits and tags.
 	@if ! git diff --quiet || ! git diff --cached --quiet; then \
 		echo "Error: working tree is dirty. Commit or stash changes first." >&2; exit 1; \
 	fi
 	set -euo pipefail; \
+	if git rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1; then \
+		BEHIND=$$(git rev-list --count 'HEAD..@{upstream}'); \
+		if [ "$$BEHIND" -gt 0 ]; then \
+			echo "Error: this branch is $$BEHIND commit(s) behind its upstream." >&2; \
+			echo "A release cut from here would miss them; pull first." >&2; \
+			exit 1; \
+		fi; \
+	fi; \
+	CURRENT=$$($(UV) version --short); \
 	NEXT_VERSION=$$(git cliff --bumped-version); \
-	echo "Bumping to $$NEXT_VERSION"; \
+	if ! printf '%s' "$$CURRENT" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$$'; then \
+		echo "Error: pyproject.toml's version is '$$CURRENT', which I cannot compare." >&2; \
+		exit 1; \
+	fi; \
+	if ! printf '%s' "$$NEXT_VERSION" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$$'; then \
+		echo "Error: git cliff answered '$$NEXT_VERSION', which is not a vX.Y.Z tag." >&2; \
+		exit 1; \
+	fi; \
+	if ! $(PYTHON) -c 'import sys; key = lambda v: tuple(int(p) for p in v.lstrip("v").split("-")[0].split(".")); sys.exit(0 if key(sys.argv[2]) > key(sys.argv[1]) else 1)' "$$CURRENT" "$$NEXT_VERSION"; then \
+		echo "Error: git cliff proposes $$NEXT_VERSION, which is not newer than $$CURRENT." >&2; \
+		echo "That usually means the newest tag is not reachable from this branch, so" >&2; \
+		echo "git cliff keeps proposing a version that was already released. Tags on HEAD:" >&2; \
+		git tag --merged HEAD --sort=-v:refname | sed -n '1,5p' | sed 's/^/  /' >&2; \
+		exit 1; \
+	fi; \
+	if git rev-parse -q --verify "refs/tags/$$NEXT_VERSION" >/dev/null; then \
+		echo "Error: tag $$NEXT_VERSION already exists locally; tags are immutable." >&2; \
+		exit 1; \
+	fi; \
+	if [ -n "$$(git ls-remote --tags origin "refs/tags/$$NEXT_VERSION" 2>/dev/null || true)" ]; then \
+		echo "Error: tag $$NEXT_VERSION already exists on origin; bump past it instead." >&2; \
+		exit 1; \
+	fi; \
+	echo "Bumping $$CURRENT -> $$NEXT_VERSION"; \
 	$(UV) version "$$NEXT_VERSION"; \
 	$(UV) lock; \
 	$(MAKE) ch; \
 	if [ -f CITATION.cff ]; then \
-		sed -E -i "s|^version: .*|version: \"$$NEXT_VERSION\"|; s|^date-released: .*|date-released: \"$$(date +%Y-%m-%d)\"|" CITATION.cff; \
+		sed -E -i.bak "s|^version: .*|version: \"$$NEXT_VERSION\"|; s|^date-released: .*|date-released: \"$$(date +%Y-%m-%d)\"|" CITATION.cff; \
+		rm -f CITATION.cff.bak; \
 		echo "CITATION.cff set to $$NEXT_VERSION"; \
 	fi; \
-	git add -u && git commit -m "chore: release $$NEXT_VERSION"; \
+	if ! $(MAKE) release-check VERSION="$$NEXT_VERSION"; then \
+		echo "Restoring the version files; nothing was committed or tagged." >&2; \
+		git checkout -- pyproject.toml uv.lock CHANGELOG.md; \
+		if [ -f CITATION.cff ]; then git checkout -- CITATION.cff; fi; \
+		exit 1; \
+	fi; \
+	git add pyproject.toml uv.lock CHANGELOG.md; \
+	if [ -f CITATION.cff ]; then git add CITATION.cff; fi; \
+	git commit -m "chore: release $$NEXT_VERSION"; \
 	git tag -a "$$NEXT_VERSION" -m "Release $$NEXT_VERSION"; \
 	echo; \
 	echo "Tagged $$NEXT_VERSION. Nothing has been pushed."; \
