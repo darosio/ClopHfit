@@ -1,6 +1,8 @@
 # 0002. Put the Kd(pH) linkage in the quench model, not in a separate fitter
 
-Status: proposed (2026-12-07), branch `experiment/kd-ph-linkage`
+Status: proposed (2026-12-07). A first implementation was attempted and
+**withdrawn** the same day; see "First implementation" below. No code on this
+branch.
 
 ## Context
 
@@ -75,6 +77,49 @@ likelihood, not from the model.
   `pKa` 7.71 for the A09 December series).
 - Test 3: simulated series with known `Kd1`, `pKa` and a pH offset must recover
   the mean; the offset is the quantity most likely to be confounded.
+
+## First implementation: withdrawn
+
+A series mode was implemented by the simple route: the model already broadcasts
+over `(n_conc, n_rep)`, so a pH series is one stacked dataset with one pH per
+replicate, and only the line generating `Kd` changes. That part worked -
+per-replicate `Kd` equalled `Kd1 (1 + 10**(pH - pKa))` to the digit, and a
+synthetic two-condition series with known Kd1 = 30 mM and pKa = 7.7 recovered
+both. 35 tests passed.
+
+It was withdrawn because on real data it does not reproduce the reference. Fitting
+the eight December A09 conditions through the band-reduced ladder
+(`exc_anionic` + `em_exc278`) returns **Kd1 = 13.1 mM, pKa = 6.944**
+[6.76, 7.03], against **29.8 mM, 7.773 [7.70, 7.82]** from the whole-scan model
+that the manuscript uses. Per-condition fits of the same ladders agree with the
+stage-one values, so the ladder is not at fault; more wells moved pKa *down*
+(6.951 -> 6.897), so it is not under-powering either.
+
+**Diagnosed cause.** The noise parameters cannot be shared across conditions.
+Fitting each condition alone:
+
+| pH   | Kd (mM) | sigma_protein | sigma_obs (exc) | sigma_obs (278 nm) |
+| ---- | ------- | ------------- | --------------- | ------------------ |
+| 6.34 | 36.4    | 0.083         | 0.039           | 0.013              |
+| 6.73 | 30.6    | 0.046         | 0.053           | 0.008              |
+| 7.25 | 29.2    | 0.051         | 0.003           | **0.153**          |
+| 7.67 | 56.6    | 0.008         | 0.031           | 0.004              |
+| 8.15 | 120.4   | 0.025         | 0.030           | 0.009              |
+
+The 278 nm window needs 0.153 at one pH and 0.004-0.01 elsewhere, a 40-fold
+spread, so one shared value reweights the residuals and the shared curve absorbs
+it as a steeper shape. `bound_channels` was ruled out: it moves Kd at pH 5.5 from
+27.1 to 21.9 but leaves pH 7.7 at 57.7.
+
+**Why the fix was not landed.** Per-condition noise means a per-condition
+`sigma_obs` inside `_observe`, whose ragged branch normalises as
+`n_obs * sum(log sigma) / n_channel` - correct only for a channel-only sigma. Two
+attempts to generalise it broke `test_masked_likelihood_matches_the_full_grid_one`
+and the runner test, because that path is shared with the vanthoff fitter. Doing
+this properly means generalising `_observe` to a per-cell normalising constant and
+re-verifying every caller, which is its own change with its own tests.
+
+So the next attempt should start from `_observe`, not from the series mode.
 
 ## Temperature
 
