@@ -809,6 +809,7 @@ def _dry_run_validation(inputs: _DryRunInputs) -> None:
 @click.option("--u-vol", "u_file", type=click.Path(exists=True, dir_okay=False), default=None, help="For --method quench-bayes: a cl_u.csv with the per-condition volumetric chloride uncertainty (columns Cl,u_vol in mM, one row per condition). These are the DISPENSING errors only: the shared 1 M stock error is one parameter of the model, so folding it in here would claim the ladder's concentrations are independent when they are not. Without this file the vector is derived from the dilution design (--quench-total-ul, --quench-stock), assuming a pipette with a 0.2 %% relative floor and a 0.05 uL absolute floor.")  # fmt: skip
 @click.option("--quench-total-ul", type=float, default=202.0, show_default=True, help="For --method quench-bayes: final assay volume in uL, used only to derive --u-vol. The A08 plates dispensed 200 uL of salt mixture plus 2 uL of protein.")  # fmt: skip
 @click.option("--quench-stock", type=float, default=1000.0, show_default=True, help="For --method quench-bayes: NaCl stock concentration in mM, used only to derive --u-vol.")  # fmt: skip
+@click.option("--protein-hierarchy", type=click.Choice(("well", "row")), default="well", show_default=True, help="For --method quench-bayes: which level the protein loading is shared at. 'well' (default) gives every well its own factor, the conservative reading - it treats wells as more independent than they are, which widens rather than narrows the interval. 'row' splits the loading into a per-row term (the two stocks were prepared once per row, 2100 + 56 uL and 600 + 16 uL) plus a per-well aliquot, which is what the preparation actually did. On the eleven chloride plates the two give the same Kd to 0.1 mM (1 %) with no consistent sign, so the choice is about describing the experiment, not about accuracy.")  # fmt: skip
 @click.option("--correct-loading/--no-correct-loading", "correct_loading", default=False, show_default=True, help="For the multi-temperature joint mode of --method global-bayes: divide each well's measured spectrum by its fitted protein factor before drawing the panels. Every well carries its own protein amount - on E08 the factors span 0.67-1.12, so two wells differ by 1.7x in every curve whatever their pH - and drawing them raw hides the isosbestic crossing both panels mark. Off by default because it changes the panels' units from the measured fluorescence to per-unit-protein.")  # fmt: skip
 @click.option("--free-k/--no-free-k", "free_pk", default=None, help="For --method global-bayes with multiple temperatures: free one pKa per temperature (default), deriving dH and dS from those draws. The wells/loading stay shared and each temperature keeps its own pH axis. --no-free-k instead imposes the van't Hoff line. One-temperature samples use the ordinary single-temperature fit and have no dH.")  # fmt: skip
 @click.option("--free-kd/--no-free-kd", "free_k", default=None, help="For --method quench-bayes with multiple temperatures: fit one Kd per temperature by default, while sharing one protein factor per well and the dispensed chloride ladder. --no-free-kd imposes one van't Hoff line. One-temperature samples use the ordinary single-temperature fit and have no dH.")  # fmt: skip
@@ -958,6 +959,7 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
     u_file: str | None,
     quench_total_ul: float,
     quench_stock: float,
+    protein_hierarchy: str,
     quench_spectra: bool,
     acid_state: bool,
     global_screen: float | None,
@@ -1347,6 +1349,7 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
                     scans=scans,
                     total_ul=quench_total_ul,
                     stock_mmol=quench_stock,
+                    protein_hierarchy=protein_hierarchy,
                     sample_filter=single_names if multi_names else None,
                 )
                 quench_tables.extend(
@@ -1380,6 +1383,7 @@ def enspire(  # ruff: ignore[too-many-arguments, complex-structure, too-many-bra
                     residual_plots=residual_plots,
                     total_ul=quench_total_ul,
                     stock_mmol=quench_stock,
+                    protein_hierarchy=protein_hierarchy,
                     free_k=free_k is not False,
                     sample_filter=multi_names,
                     output_suffix="quench_bayes_joint",

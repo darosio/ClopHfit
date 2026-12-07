@@ -365,6 +365,8 @@ def run_quench_bayes(  # ruff: ignore[too-many-arguments]
     scans: Sequence[str] = (),
     total_ul: float = DEFAULT_TOTAL_UL,
     stock_mmol: float = DEFAULT_STOCK_MM,
+    pip_file: Path | None = None,
+    protein_hierarchy: str = "well",
     sample_filter: Sequence[str] | None = None,
 ) -> list[QuenchRun]:
     """Fit every sample's chloride ladder and write one trace per fit.
@@ -407,6 +409,12 @@ def run_quench_bayes(  # ruff: ignore[too-many-arguments]
         Final assay volume, uL, for the derived uncertainty.
     stock_mmol : float
         Stock concentration, mM, for the derived uncertainty.
+    pip_file : Path | None
+        A per-condition pipette inaccuracy bound, in the same ``Cl,value``
+        shape as ``cl_u.csv``; ``None`` omits the term.
+    protein_hierarchy : str
+        ``"well"`` (default) or ``"row"``, see
+        :func:`clophfit.fitting.quench.fit_quench_bayes`.
     sample_filter : Sequence[str] | None
         Optional sample names to fit; the automatic CLI uses this to keep the
         single-temperature runner off samples routed to the joint model.
@@ -456,6 +464,7 @@ def run_quench_bayes(  # ruff: ignore[too-many-arguments]
         u_vol = resolve_u_vol(
             u_file, ladder.conc, total_ul=total_ul, stock_mmol=stock_mmol
         )
+        pip_accuracy = None if pip_file is None else read_u_vol(pip_file, ladder.conc)
         kd_center = float(np.sqrt(ladder.conc[1] * ladder.conc[-1]))
         accept = 0.9 if target_accept is None else target_accept
         if spectra:
@@ -477,6 +486,8 @@ def run_quench_bayes(  # ruff: ignore[too-many-arguments]
             trace = fit_quench_bayes(
                 ladder,
                 u_vol=u_vol,
+                pip_accuracy=pip_accuracy,
+                protein_hierarchy=protein_hierarchy,
                 kd_center=kd_center,
                 bound_channels=bound_channel_indices(chosen),
                 seed=seed,
@@ -846,6 +857,8 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
     scans: Sequence[str] = (),
     residual_plots: bool = False,
     total_ul: float = DEFAULT_TOTAL_UL,
+    pip_file: Path | None = None,
+    protein_hierarchy: str = "well",
     stock_mmol: float = DEFAULT_STOCK_MM,
     free_k: bool = True,
     sample_filter: Sequence[str] | None = None,
@@ -895,6 +908,12 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
         writes.
     total_ul : float
         Final assay volume, uL, for the derived uncertainty.
+    pip_file : Path | None
+        A per-condition pipette inaccuracy bound, in the same ``Cl,value``
+        shape as ``cl_u.csv``; ``None`` omits the term.
+    protein_hierarchy : str
+        ``"well"`` (default) or ``"row"``, see
+        :func:`clophfit.fitting.quench.fit_quench_bayes`.
     stock_mmol : float
         Stock concentration, mM, for the derived uncertainty.
     free_k : bool
@@ -974,6 +993,7 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
             )
             raise EnspireRunError(msg)
         u_vol = resolve_u_vol(u_file, grid, total_ul=total_ul, stock_mmol=stock_mmol)
+        pip_accuracy = None if pip_file is None else read_u_vol(pip_file, grid)
         data = VanthoffQuenchData(
             y=np.stack([one.y for one in ladders], axis=0),
             conc=grid,
@@ -985,6 +1005,8 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
         trace = fit_vanthoff_quench_bayes(
             data,
             u_vol=u_vol,
+            pip_accuracy=pip_accuracy,
+            protein_hierarchy=protein_hierarchy,
             free_k=free_k_used,
             seed=seed,
             draws=draws,

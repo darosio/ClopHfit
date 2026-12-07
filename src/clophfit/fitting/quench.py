@@ -76,6 +76,7 @@ plate's replicate scatter is loading rather than chloride.
 
 from __future__ import annotations
 
+import operator
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -96,6 +97,145 @@ if TYPE_CHECKING:
 STOCK_SD = 0.005
 #: Default per-well mixing error (relative), separate from the pipette volume.
 MIX_SD = 0.002
+#: Divisor that turns a manufacturer "+-" bound into a standard deviation. The
+#: bound is a limit on a systematic deviation, not an observed spread, so the
+#: rectangular reading (sigma = bound / sqrt(3)) is the one that does not invent
+#: a distribution the datasheet never stated.
+RECTANGULAR_SD = 3.0**0.5
+
+
+#: Manufacturer's specification per pipette, as (test volume uL, systematic %,
+#: random %). Eppendorf Research plus, taken at the test volumes the same
+#: instrument was actually used at on these plates. A volume between two rows
+#: uses the closer, more conservative row; a volume above the largest row uses
+#: that row.
+PIPETTES: dict[str, tuple[tuple[float, float, float], ...]] = {
+    "P2": ((1.25, 2.5, 1.5), (2.5, 1.4, 0.7)),
+    "P10": ((5.0, 1.5, 0.8), (10.0, 1.0, 0.5)),
+    "P20": ((10.0, 1.2, 0.6), (20.0, 1.0, 0.4)),
+    "P200": ((20.0, 2.5, 0.7), (100.0, 1.0, 0.3), (200.0, 0.6, 0.2)),
+}
+#: Nominal maximum volume of each pipette, uL, for choosing which one to use.
+PIPETTE_MAX: dict[str, float] = {"P2": 2.5, "P10": 10.0, "P20": 20.0, "P200": 200.0}
+#: Volume tolerance, uL, when deciding which instrument covers a volume.
+VOLUME_TOL_UL = 1e-9
+#: Floor for a Normal's sigma where a bound is legitimately zero.
+SIGMA_FLOOR = 1e-9
+
+
+def choose_pipette(volume_ul: float) -> str:
+    """Pick the smallest pipette whose range covers a volume.
+
+    Parameters
+    ----------
+    volume_ul : float
+        Volume to dispense, uL.
+
+    Returns
+    -------
+    str
+        The instrument's name, one of the keys of :data:`PIPETTES`.
+
+    Raises
+    ------
+    ValueError
+        When the volume exceeds every instrument in :data:`PIPETTES`.
+    """
+    for name in ("P2", "P10", "P20", "P200"):
+        if volume_ul <= PIPETTE_MAX[name] + VOLUME_TOL_UL:
+            return name
+    msg = f"{volume_ul} uL is beyond every pipette in PIPETTES"
+    raise ValueError(msg)
+
+
+def pipette_relative_errors(volume_ul: float) -> tuple[float, float]:
+    """Systematic and random relative error of one dispensing, as fractions.
+
+    Interpolates nothing. A manufacturer quotes a specification at test volumes
+    and the error is larger below them, so a volume between two rows takes the
+    larger error of the row beneath it; below the first row it takes that row,
+    which is the conservative reading of an extrapolation.
+    """
+    name = choose_pipette(volume_ul)
+    specs = PIPETTES[name]
+    under = [r for r in specs if r[0] <= volume_ul + 1e-9]
+    row = max(under, key=operator.itemgetter(0)) if under else specs[0]
+    test, sys_pct, rnd_pct = row
+    # at and above the test volume the datasheet's percentage applies; below it
+    # the error is dominated by the fixed uL the instrument can repeat, so the
+    # absolute figure is the honest one and the relative error grows as 1/v
+    scale = 1.0 if volume_ul >= test else test / volume_ul
+    return sys_pct / 100.0 * scale, rnd_pct / 100.0 * scale
+
+
+def ladder_uncertainty(
+    conc: ArrayF, *, total_ul: float = 200.0, stock_mmol: float = 1000.0
+) -> tuple[ArrayF, ArrayF]:
+    """Propagate the pipetting error of a complementary chloride ladder.
+
+    A ladder is made by dispensing a volume of stock and a volume of base into
+    one well of a fixed total, so the condition is ``c = C_A v_A / (v_A + v_B)``
+    and a relative error on either volume reaches it only in proportion to the
+    base's share, ``v_B / (v_A + v_B)``. Both volumes come from the pipette
+    whose range covers them, and their random errors add in quadrature.
+
+    Parameters
+    ----------
+    conc : ArrayF
+        Nominal chloride per condition, mM, zero row first.
+    total_ul : float
+        Final assay volume per well, uL.
+    stock_mmol : float
+        Chloride stock concentration, mM.
+
+    Returns
+    -------
+    tuple[ArrayF, ArrayF]
+        ``(u_random, u_systematic)``, absolute, mM, per condition including the
+        zero row, which gets zero on both because it carries no chloride
+        volume. The systematic part is a bound, not a standard deviation; feed
+        it to :func:`accuracy_to_sd` to use it as a prior width.
+    """
+    c = np.asarray(conc, dtype=np.float64)
+    out_r = np.zeros_like(c)
+    out_s = np.zeros_like(c)
+    for i, ci in enumerate(c):
+        if ci <= 0:
+            continue
+        v_a = ci * total_ul / stock_mmol
+        v_b = total_ul - v_a
+        if v_a <= 0 or v_a > total_ul:
+            continue
+        share = v_b / total_ul
+        if v_b > VOLUME_TOL_UL:
+            s_a, r_a = pipette_relative_errors(v_a)
+            s_b, r_b = pipette_relative_errors(v_b)
+            rnd = share * np.hypot(r_a, r_b)
+            sysb = share * np.hypot(s_a, s_b)
+        else:
+            # the well is filled from the stock alone, so no complementary
+            # volume error reaches the condition; what remains is the stock's
+            # own and is a separate, shared term
+            s_a, r_a = pipette_relative_errors(v_a)
+            rnd = 0.0
+            sysb = 0.0
+        out_r[i] = rnd * ci
+        out_s[i] = sysb * ci
+    return out_r, out_s
+
+
+def accuracy_to_sd(bound: ArrayF) -> ArrayF:
+    """Convert a pipette inaccuracy bound into a rectangular standard deviation.
+
+    A manufacturer's "+-" at a test volume bounds a systematic deviation of the
+    instrument, not a spread of independent draws. Treating it as uniform over
+    ``[-bound, +bound]`` gives ``sigma = bound / sqrt(3)``; that is the
+    convention used here, and it is a choice the caller can override by passing
+    a standard deviation straight to the fitter.
+    """
+    return np.asarray(bound, dtype=np.float64) / RECTANGULAR_SD
+
+
 #: Prior SD on ``sigma_protein``; deliberately wide, three controls inform it.
 PROTEIN_SD_PRIOR = 0.10
 #: One control row plus at least one positive condition.
@@ -189,10 +329,12 @@ def relative_volume_sd(conc: ArrayF, u_vol: ArrayF) -> ArrayF:
     return np.asarray(u[positive] / c[positive], dtype=np.float64)
 
 
-def fit_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-statements] - x
+def fit_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-statements, too-many-branches, complex-structure] - x
     data: QuenchData,
     *,
     u_vol: ArrayF | None = None,
+    pip_accuracy: ArrayF | None = None,
+    protein_hierarchy: str = "well",
     kd_center: float | None = None,
     kd_sd: float = 2.0,
     protein_sd_prior: float = PROTEIN_SD_PRIOR,
@@ -218,6 +360,20 @@ def fit_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-statements] -
         the shared stock term. ``None`` gives the whole ladder the same
         relative precision as ``stock_sd``, which is the correct degenerate
         case rather than a silent guess.
+    pip_accuracy : ArrayF | None
+        Manufacturer's inaccuracy bound per positive condition, in mM, on the
+        volume of chloride stock dispensed. The two stocks were pipetted into
+        every well separately, so this error is independent between wells but
+        *shared by the replicates of one condition* - one pipette at one volume
+        setting prepared all of them. It is therefore one offset per condition,
+        not one per well, and it is converted to a rectangular standard
+        deviation (:func:`accuracy_to_sd`). ``None`` omits the term.
+    protein_hierarchy : str
+        ``"well"`` gives every well its own protein factor. ``"row"`` splits it
+        into a per-row term - the two stocks were prepared once per row, so the
+        protein concentration is a property of the row - plus a per-well
+        deviation for the aliquot of mixture. Shared across temperatures either
+        way.
     kd_center : float | None
         Centre of the log-normal prior on ``Kd``, in mM. ``None`` takes the
         middle of the positive ladder, the least informative choice the data
@@ -341,10 +497,29 @@ def fit_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-statements] -
         # A padded cell has no observation, so its protein factor would be a
         # pure prior draw contributing to `sigma_protein` a value no data
         # support. `_protein_prior` keeps the density over the cells that exist.
-        log_protein = _protein_prior(
-            sigma_protein, present=data.present, shape=(n_conc, n_rep)
-        )
-        protein = pm.Deterministic("protein_factor", pt.exp(log_protein))
+        if protein_hierarchy == "row":
+            # The two stocks were prepared once per row (2100 + 56 uL of protein
+            # and 600 + 16 uL), so every well of a row draws from the same pair
+            # and the protein concentration is a property of the row. What is
+            # left for the well is the aliquot of mixture pipetted into it.
+            sigma_row = pm.HalfNormal("sigma_row", sigma=protein_sd_prior)
+            sigma_within = pm.HalfNormal("sigma_within", sigma=protein_sd_prior)
+            log_row = pm.Normal(
+                "log_protein_row",
+                mu=-(sigma_row**2) / 2.0,
+                sigma=sigma_row,
+                shape=(n_rep,),
+            )
+            log_within = _protein_prior(
+                sigma_within, present=data.present, shape=(n_conc, n_rep)
+            )
+            log_protein = log_row[None, :] + log_within
+            protein = pm.Deterministic("protein_factor", pt.exp(log_protein))
+        else:
+            log_protein = _protein_prior(
+                sigma_protein, present=data.present, shape=(n_conc, n_rep)
+            )
+            protein = pm.Deterministic("protein_factor", pt.exp(log_protein))
         # concentration: one shared stock offset for the whole ladder, and
         # per-well mixing plus pipetting, all multiplicative on the log scale
         delta_stock = pm.Normal("delta_stock", mu=0.0, sigma=stock_sd)
@@ -354,9 +529,24 @@ def fit_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-statements] -
         delta_vol = pm.Normal(
             "delta_vol", mu=0.0, sigma=rel[:, None], shape=(n_conc - 1, n_rep)
         )
+        # one pipette at one volume setting served every replicate of a
+        # condition, so its systematic deviation is shared within the condition
+        if pip_accuracy is None:
+            delta_pip: float | pm.math.TensorVariable = 0.0
+        else:
+            pa = np.asarray(pip_accuracy, dtype=np.float64)
+            pa = pa[-positive.size :]  # either the ladder or its positive part
+            # a condition filled from one stock has no complementary volume, so
+            # its bound is legitimately zero; a Normal needs a positive sigma
+            pip_rel = np.maximum(
+                accuracy_to_sd(pa) / np.asarray(positive, dtype=np.float64), SIGMA_FLOOR
+            )
+            delta_pip = pm.Normal(
+                "delta_pip", mu=0.0, sigma=pip_rel[:, None], shape=(n_conc - 1, 1)
+            )
         x_pos = pm.Deterministic(
             "x_positive",
-            positive[:, None] * pt.exp(delta_stock + delta_mix + delta_vol),
+            positive[:, None] * pt.exp(delta_stock + delta_mix + delta_vol + delta_pip),
         )
         x_true = pm.Deterministic(
             "x_true",
@@ -1040,10 +1230,12 @@ def _profiled_rss(y_t: ArrayF, q: ArrayF, mask: np.ndarray | None) -> float:
     return total
 
 
-def fit_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-statements]
+def fit_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-statements, too-many-branches]
     data: VanthoffQuenchData,
     *,
     u_vol: ArrayF | None = None,
+    pip_accuracy: ArrayF | None = None,
+    protein_hierarchy: str = "well",
     kd_center: float | None = None,
     kd_sd: float = 1.0,
     slope_sd: float = 3000.0,
@@ -1097,6 +1289,13 @@ def fit_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
         Absolute volumetric chloride SD per condition, mM, excluding the
         shared stock term; ``None`` gives every condition the ``stock_sd``
         relative precision.
+    pip_accuracy : ArrayF | None
+        Manufacturer's inaccuracy bound per positive condition, mM, on the
+        volume of stock dispensed. One offset per condition, shared by that
+        condition's replicates, converted with :func:`accuracy_to_sd`.
+    protein_hierarchy : str
+        ``"well"`` gives every well its own protein factor; ``"row"`` splits it
+        into a per-row term plus a per-well deviation.
     kd_center : float | None
         Centre of the log-normal prior on ``pKd`` at the mean inverse
         temperature; ``None`` takes the geometric middle of the positive
@@ -1200,10 +1399,29 @@ def fit_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
         # A padded cell has no observation, so its protein factor would be a
         # pure prior draw contributing to `sigma_protein` a value no data
         # support. `_protein_prior` keeps the density over the cells that exist.
-        log_protein = _protein_prior(
-            sigma_protein, present=data.present, shape=(n_conc, n_rep)
-        )
-        protein = pm.Deterministic("protein_factor", pt.exp(log_protein))
+        if protein_hierarchy == "row":
+            # The two stocks were prepared once per row (2100 + 56 uL of protein
+            # and 600 + 16 uL), so every well of a row draws from the same pair
+            # and the protein concentration is a property of the row. What is
+            # left for the well is the aliquot of mixture pipetted into it.
+            sigma_row = pm.HalfNormal("sigma_row", sigma=protein_sd_prior)
+            sigma_within = pm.HalfNormal("sigma_within", sigma=protein_sd_prior)
+            log_row = pm.Normal(
+                "log_protein_row",
+                mu=-(sigma_row**2) / 2.0,
+                sigma=sigma_row,
+                shape=(n_rep,),
+            )
+            log_within = _protein_prior(
+                sigma_within, present=data.present, shape=(n_conc, n_rep)
+            )
+            log_protein = log_row[None, :] + log_within
+            protein = pm.Deterministic("protein_factor", pt.exp(log_protein))
+        else:
+            log_protein = _protein_prior(
+                sigma_protein, present=data.present, shape=(n_conc, n_rep)
+            )
+            protein = pm.Deterministic("protein_factor", pt.exp(log_protein))
         delta_stock = pm.Normal("delta_stock", mu=0.0, sigma=stock_sd)
         # The ladder was dispensed once and the same well is read at every
         # temperature, so its mixing and dispensing error is *one* draw, not a
@@ -1219,8 +1437,23 @@ def fit_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
             sigma=rel[:, None],
             shape=(n_conc - 1, n_rep),
         )
+        # see fit_quench_bayes: one pipette at one setting prepared every
+        # replicate of a condition, so its inaccuracy is shared within it
+        if pip_accuracy is None:
+            delta_pip: float | pm.math.TensorVariable = 0.0
+        else:
+            pa = np.asarray(pip_accuracy, dtype=np.float64)
+            pa = pa[-positive.size :]  # either the ladder or its positive part
+            # a condition filled from one stock has no complementary volume, so
+            # its bound is legitimately zero; a Normal needs a positive sigma
+            pip_rel = np.maximum(
+                accuracy_to_sd(pa) / np.asarray(positive, dtype=np.float64), SIGMA_FLOOR
+            )
+            delta_pip = pm.Normal(
+                "delta_pip", mu=0.0, sigma=pip_rel[:, None], shape=(n_conc - 1, 1)
+            )
         x_pos = positive[:, None] * pt.exp(
-            delta_stock + delta_mix + delta_vol
+            delta_stock + delta_mix + delta_vol + delta_pip
         )  # (C-1, R)
         zeros = pt.zeros((1, n_rep))
         x_true = pt.concatenate([zeros, x_pos], axis=0)  # type: ignore[no-untyped-call]
