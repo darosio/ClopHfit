@@ -3,6 +3,20 @@
 
 # Changelog
 
+## [0.18.0] - 2026-12-07
+
+### 🚀 Features
+
+- *(quench)* Split protein loading per row or per well
+
+### 📚 Documentation
+
+- *(changelog)* Drop the duplicated 0.17.0 section
+
+### 🦾 Build
+
+- *(deps)* Bump odrpack from 0.7.1 to 0.8.0
+
 ## [0.17.0] - 2026-12-04
 
 ### 🚀 Features
