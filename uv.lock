@@ -806,7 +806,7 @@ requires-dist = [
     { name = "pandas", specifier = ">=3.1.2" },
     { name = "pydata-sphinx-theme", marker = "extra == 'docs'", specifier = ">=0.23.0" },
     { name = "pygments", marker = "extra == 'docs'", specifier = ">=2.21.0" },
-    { name = "pymc", specifier = ">=6.5.0" },
+    { name = "pymc", specifier = ">=6.5.1" },
     { name = "pyparsing", specifier = ">=3.3.4" },
     { name = "scipy", specifier = ">=1.18.1" },
     { name = "seaborn", specifier = ">=0.13.2" },
@@ -3748,7 +3748,7 @@ wheels = [
 
 [[package]]
 name = "pymc"
-version = "6.5.0"
+version = "6.5.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "arviz" },
@@ -3763,9 +3763,9 @@ dependencies = [
     { name = "threadpoolctl" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/eb/41/71bafeac613db5e959dbe8b5d3719f913c066e3da147f260241c283d4492/pymc-6.5.0.tar.gz", hash = "sha256:23d7caf42297b4014f579c17faf23610c4ee6c8eec9bb1b71b2ed1739f856188", size = 574216, upload-time = "2026-12-11T21:59:28.879Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/56/f1/28715ee1611648dc8ba57bd4a3f43338be5b033666a2634291ca3ea5d305/pymc-6.5.1.tar.gz", hash = "sha256:0c2cdf574c9067879195db8af113b6955bfd01b380998d93df623c0a0f7a1786", size = 575167, upload-time = "2026-12-19T14:43:04.273Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/da/8c/a331764092e7119803094cd710831eeede0cde6a0e45e1db9107a6353a9b/pymc-6.5.0-py3-none-any.whl", hash = "sha256:10705284b37b4da8f166b4e245ac5ad32e794fc3ef21ed23913234f8fa70cee1", size = 628384, upload-time = "2026-12-11T21:59:27.321Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/6a/0361096eb1970cd6e948adc61be2843f72b06c6e7f10bb6dc5abf9c0ad92/pymc-6.5.1-py3-none-any.whl", hash = "sha256:15db792e417fa717d373f835b43540203c78e343a567f8b77112e34977cc063d", size = 627695, upload-time = "2026-12-19T14:43:02.887Z" },
 ]
 
 [[package]]
