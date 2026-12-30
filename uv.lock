@@ -817,7 +817,7 @@ requires-dist = [
     { name = "sphinxcontrib-plantuml", marker = "extra == 'docs'", specifier = ">=0.31" },
     { name = "sympy", specifier = ">=1.14.0" },
     { name = "tqdm", specifier = ">=4.70.2" },
-    { name = "uncertainties", specifier = ">=3.2.3" },
+    { name = "uncertainties", specifier = ">=3.3.0" },
     { name = "xlrd", specifier = ">=2.0.2" },
 ]
 provides-extras = ["gpu", "docs"]
@@ -4912,11 +4912,11 @@ wheels = [
 
 [[package]]
 name = "uncertainties"
-version = "3.2.3"
+version = "3.3.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/fe/0c/cb09f33b26955399c675ab378e4063ed7e48422d3d49f96219ab0be5eba9/uncertainties-3.2.3.tar.gz", hash = "sha256:76a5653e686f617a42922d546a239e9efce72e6b35411b7750a1d12dcba03031", size = 160492, upload-time = "2025-04-21T19:58:28.63Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7b/a6/14c64a8c575bbc796cb1fa715181e0ecc2fa7fb07460339fa95c664e6440/uncertainties-3.3.0.tar.gz", hash = "sha256:e945399e9ccbaea1280f5f361d68d49dba4518630135cbf5d2430139e0c9618e", size = 169395, upload-time = "2026-12-30T16:08:56.009Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8f/5e/f1e1dd319e35e962a4e00b33150a8868b6329cc1d19fd533436ba5488f09/uncertainties-3.2.3-py3-none-any.whl", hash = "sha256:313353900d8f88b283c9bad81e7d2b2d3d4bcc330cbace35403faaed7e78890a", size = 60118, upload-time = "2025-04-21T19:58:26.864Z" },
+    { url = "https://files.pythonhosted.org/packages/6d/ef/79da9f890a13ccf96c2b4e6dd3aa3db60f43dc72f5e0884ad2877e644272/uncertainties-3.3.0-py3-none-any.whl", hash = "sha256:0154ad9f442892e56a29574413a7019f1ea28cc888b4d4f28993a1e9dd2c740e", size = 61149, upload-time = "2026-12-30T16:08:54.95Z" },
 ]
 
 [[package]]
