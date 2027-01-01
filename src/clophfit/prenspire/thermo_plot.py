@@ -69,7 +69,7 @@ def vanthoff_curve(
     # pH space; a ligand plate's k is the Kd in mM and the curve is
     # Langmuir in concentration space
     frac = 1.0 / (1.0 + np.power(10.0, k - grid)) if model.is_ph else grid / (grid + k)
-    return s0 + (s1 - s0) * frac
+    return np.asarray(s0 + (s1 - s0) * frac, dtype=np.float64)
 
 
 def vanthoff_enthalpy(model: VanthoffModel) -> float:
@@ -127,8 +127,8 @@ def vanthoff_right_line(model: VanthoffModel, inv: np.ndarray) -> np.ndarray:
     """
     fitted = model.a + model.b * (inv - model.m)
     if model.is_ph:
-        return fitted
-    return np.power(10.0, fitted)
+        return np.asarray(fitted, dtype=np.float64)
+    return np.asarray(np.power(10.0, fitted), dtype=np.float64)
 
 
 def vanthoff_axes_for(*, is_ph: bool) -> VanthoffAxes:

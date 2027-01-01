@@ -939,7 +939,7 @@ def run_vanthoff_quench_bayes(  # ruff: ignore[too-many-arguments, too-many-stat
         When a sample carries fewer than two usable temperatures, or its
         ladders do not share a chloride grid.
     """
-    import arviz as az  # ruff: ignore[import-outside-top-level]  # type: ignore[import-untyped]
+    import arviz as az  # ruff: ignore[import-outside-top-level]
 
     from clophfit.fitting.model_validation import (  # ruff: ignore[import-outside-top-level]
         trace_diagnostics,

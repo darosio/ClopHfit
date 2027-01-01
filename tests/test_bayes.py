@@ -2020,7 +2020,7 @@ def test_fit_binding_pymc_multi_rejects_removed_hierarchical_model() -> None:
         bayes.fit_binding_pymc_multi(
             {"A01": fr_init},
             scheme,
-            x_error_model="hierarchical_per_well",  # type: ignore[arg-type]
+            x_error_model="hierarchical_per_well",
             sampler=SamplerConfig(n_samples=2, n_tune=1),
         )
 

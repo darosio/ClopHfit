@@ -51,7 +51,7 @@ def _mixture(
     y *= amounts
     if noise:
         y += np.random.default_rng(0).normal(0.0, noise, y.shape)
-    return y
+    return np.asarray(y, dtype=np.float64)
 
 
 def test_growth_fraction_matches_hand_computed_values() -> None:

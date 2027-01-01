@@ -93,7 +93,7 @@ def fit_binding_pymc_multi(  # ruff: ignore[complex-structure, too-many-branches
     n_sd: float = 5.0,
     n_xerr: float = 1.0,
     min_x_step: float = 0.2,
-    x_error_model: Literal["deterministic", "per_well"] = "deterministic",
+    x_error_model: str = "deterministic",
     x_start_between_sigma: float = _DEFAULT_X_START_BETWEEN_SIGMA,
     learn_x_start_between: bool = False,
     ctr_free_k: bool = False,
@@ -132,7 +132,7 @@ def fit_binding_pymc_multi(  # ruff: ignore[complex-structure, too-many-branches
         Scaling factor applied to x-value uncertainties.
     min_x_step : float
         Minimum inferred change in ``x`` between consecutive titration steps.
-    x_error_model : Literal["deterministic", "per_well"]
+    x_error_model : str
         Model for x-error propagation across wells. ``"deterministic"`` shares
         one latent ``x_true`` walk across all wells; ``"per_well"`` gives each
         well its own cumulative-additions walk.
@@ -780,7 +780,9 @@ def fit_binding_pymc_multi(  # ruff: ignore[complex-structure, too-many-branches
             trace,
             fit_results,
             scheme,
-            x_error_model=x_error_model,
+            x_error_model=typing.cast(
+                "Literal['deterministic', 'per_well']", x_error_model
+            ),
             global_p_names=global_names,
         ),
     )
