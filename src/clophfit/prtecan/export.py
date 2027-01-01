@@ -1573,9 +1573,17 @@ def export_plate_fit(  # ruff: ignore[too-many-arguments]
         pd.DataFrame([
             {
                 "label": lbl,
-                "sigma_floor": v.get("sigma_floor", float("nan")),
-                "gain": v.get("gain", float("nan")),
-                "alpha": v.get("alpha", float("nan")),
+                "sigma_floor": (
+                    v.get("sigma_floor", float("nan"))
+                    if isinstance(v, Mapping)
+                    else v.sigma_floor
+                ),
+                "gain": (
+                    v.get("gain", float("nan")) if isinstance(v, Mapping) else v.gain
+                ),
+                "alpha": (
+                    v.get("alpha", float("nan")) if isinstance(v, Mapping) else v.alpha
+                ),
                 "ye_mag": result.ye_mag.get(lbl, float("nan")),
             }
             for lbl, v in sorted(noise.items())

@@ -2287,7 +2287,10 @@ def test_export_plate_fit_writes_k_per_well(tmp_path: Path) -> None:
     x = np.array([5.0, 6.0, 6.5, 7.0, 7.5, 8.0, 9.0])
 
     def curve(k: float) -> np.ndarray:
-        return 100.0 + 900.0 / (1.0 + 10.0 ** (x - k))
+        return np.asarray(
+            100.0 + 900.0 / (1.0 + 10.0 ** (x - k)),
+            dtype=np.float64,
+        )
 
     wells = {"A01": 7.0, "A12": 7.0, "B01": 6.2}
     datasets = {
@@ -3027,7 +3030,10 @@ def test_export_plate_fit_writes_the_points_the_screen_removed(tmp_path: Path) -
     x = np.array([5.0, 6.0, 6.5, 7.0, 7.5, 8.0, 9.0])
 
     def curve(k: float) -> np.ndarray:
-        return 100.0 + 900.0 / (1.0 + 10.0 ** (x - k))
+        return np.asarray(
+            100.0 + 900.0 / (1.0 + 10.0 ** (x - k)),
+            dtype=np.float64,
+        )
 
     datasets = {}
     for well, k in (("A01", 7.0), ("A12", 7.0), ("B01", 6.2)):

@@ -777,7 +777,7 @@ def compute_noise_variance(
     floor_val = np.asarray(sigma_floor, dtype=float)
     poisson = gain * np.maximum(y, 0.0)
     var = floor_val**2 + poisson + (alpha * y) ** 2
-    return np.maximum(_VAR_FLOOR, var)
+    return np.asarray(np.maximum(_VAR_FLOOR, var), dtype=np.float64)
 
 
 @dataclass(frozen=True)

@@ -22,7 +22,7 @@ Hill slope is fixed to 1 (Henderson-Hasselbalch); see
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import lmfit  # type: ignore[import-untyped]
 import numpy as np
@@ -270,7 +270,7 @@ def fit_vanthoff_model_bayes(  # ruff: ignore[too-many-arguments]
     *,
     is_ph: bool = True,
     x_sigma: float | None = None,
-    axis_tie: Mapping[str, tuple[ArrayF, ArrayF]] | None = None,
+    axis_tie: Mapping[str, tuple[np.ndarray, np.ndarray]] | None = None,
     seed: int = 0,
     draws: int = 2000,
     chains: int = 2,
@@ -309,7 +309,7 @@ def fit_vanthoff_model_bayes(  # ruff: ignore[too-many-arguments]
         reported ``K`` is Kd on the x scale).
     x_sigma : float | None
         Prior SD on each well's true titrant value,
-    axis_tie : Mapping[str, tuple[ArrayF, ArrayF]] | None
+    axis_tie : Mapping[str, tuple[np.ndarray, np.ndarray]] | None
         Per tied temperature, the index into the reference temperature's wells and
         the pH offset to add; those temperatures' latent axes then follow the
         reference instead of being sampled. See
@@ -389,8 +389,10 @@ def fit_vanthoff_model_bayes(  # ruff: ignore[too-many-arguments]
                 # reference's axes stay free and the K-x ridge loses its
                 # between-temperature half
                 pair, offset = axis_tie[t]
+                reference_axis = cast("np.ndarray", xd[reference])
                 xd[t] = pm.Deterministic(
-                    f"x_true_{t}", xd[reference][pair] + as_tensor_variable(offset)
+                    f"x_true_{t}",
+                    reference_axis[pair] + as_tensor_variable(offset),
                 )
             elif x_sigma is None:
                 xd[t] = axis[t]

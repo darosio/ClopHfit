@@ -37,7 +37,10 @@ def test_fit_binding_pymc_x_error_adjustment() -> None:
 
     # Generate y based on xc_true
     def binding_model(x: np.ndarray, k: float, s0: float, s1: float) -> np.ndarray:
-        return s0 + (s1 - s0) * (10 ** (x - k) / (1 + 10 ** (x - k)))
+        return np.asarray(
+            s0 + (s1 - s0) * (10 ** (x - k) / (1 + 10 ** (x - k))),
+            dtype=np.float64,
+        )
 
     y_true = binding_model(xc_true, k_true, s0_true, s1_true)
     # Add small noise to y

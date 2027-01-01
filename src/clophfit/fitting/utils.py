@@ -111,7 +111,10 @@ def robust_z_scores(residuals: np.ndarray, sigma: float | None = None) -> np.nda
     if not np.isfinite(scale) or scale <= 0:
         return np.zeros(len(residuals), dtype=float)
     med = float(np.nanmedian(residuals))
-    return np.abs((np.asarray(residuals, dtype=float) - med) / scale)
+    return np.asarray(
+        np.abs((np.asarray(residuals, dtype=float) - med) / scale),
+        dtype=np.float64,
+    )
 
 
 def studentized_scores(

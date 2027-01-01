@@ -66,7 +66,7 @@ def _squared_residuals(grp: pd.DataFrame) -> np.ndarray:
     r = grp["raw_res"].to_numpy(dtype=float, copy=True)
     if "dof_scale" in grp.columns:
         r *= grp["dof_scale"].to_numpy(dtype=float)
-    return r**2
+    return np.asarray(r**2, dtype=np.float64)
 
 
 def _plate_noise_model_from_nnls(

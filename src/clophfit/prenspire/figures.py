@@ -448,7 +448,10 @@ def _residual_figure(  # ruff: ignore[too-many-statements]
             np.linspace(0, zz.shape[1] - 1, min(8, zz.shape[1])).astype(int)
         )
         ax.set_yticks(tick)
-        ax.set_yticklabels([str(wells[order[i]]) for i in tick], fontsize=7)
+        ax.set_yticklabels(
+            [str(wells[order[int(i)]]) for i in tick],
+            fontsize=7,
+        )
         ax.set_xlabel("wavelength (nm)")
         ax.set_ylabel("well, in titrant order")
         sig_rms = float(np.sqrt(np.mean(np.asarray(y, dtype=np.float64) ** 2)))
@@ -821,6 +824,7 @@ def plot_global_temperature_panels(  # ruff: ignore[complex-structure, too-many-
             ligand = np.power(np.maximum(grid, 0.0), hill)
             return np.asarray(ligand / (ligand + k**hill), dtype=np.float64)
 
+        color_by_well: list[str] | list[tuple[float, float, float, float]]
         if is_ph:
             color_by_well = ["#4c72b0"] * len(x)
             scalar = None

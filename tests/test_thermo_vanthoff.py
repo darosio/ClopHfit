@@ -30,7 +30,10 @@ def pka_at(temp_k: float) -> float:
 
 def curve(x: np.ndarray, k: float, s0: float, s1: float) -> np.ndarray:
     """Henderson-Hasselbalch signal: plateaus s0 (protonated) -> s1 (deprotonated)."""
-    return s0 + (s1 - s0) / (1.0 + np.power(10.0, k - x))
+    return np.asarray(
+        s0 + (s1 - s0) / (1.0 + np.power(10.0, k - x)),
+        dtype=np.float64,
+    )
 
 
 def test_recovers_a_known_thermodynamic_pair() -> None:
